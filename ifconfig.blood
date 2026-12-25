@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT
+// The expressions come from jc, which based them on ifconfig-parser. See LICENSE for both.
+/// `ifconfig` of macOS, the BSDs and Linux.
+namespace jc
+
+const FIELDS: [str; 27] = [
+    "name", "flags", "state", "mtu", "type", "mac_addr", "ipv4_addr", "ipv4_mask", "ipv4_bcast", "ipv6_addr",
+    "ipv6_mask", "ipv6_scope", "ipv6_type", "metric", "rx_packets", "rx_errors", "rx_dropped", "rx_overruns",
+    "rx_frame", "tx_packets", "tx_errors", "tx_dropped", "tx_overruns", "tx_carrier", "tx_collisions",
+    "rx_bytes", "tx_bytes"
+]
+const NUMBERS: [str; 16] = [
+    "mtu", "ipv6_mask", "rx_packets", "rx_bytes", "rx_errors", "rx_dropped", "rx_overruns", "rx_frame", "tx_packets",
+    "tx_bytes", "tx_errors", "tx_dropped", "tx_overruns", "tx_carrier", "tx_collisions", "metric"
+]
+
+const QUAD: str = "(?:[0-9]{1,3}\\.){3}[0-9]{1,3}"
+
+priv struct Patterns {
+    header: Vec<Pattern>
+    ipv4: Vec<Pattern>
+    ipv6: Vec<Pattern>
+    lane: Vec<Pattern>
+    other: Vec<Pattern>
+}
+
+priv fn Patterns.new() -> Patterns fails { Bad } {
+    let hex: str = "([0-9a-f]+)"
+    let mac: str = "([0-9a-f:?]+)"
+    Patterns {
+        header: [
+            Pattern.new(r"(?i)^(\S+)\s+Link\sencap:(\S+\s?\S+)(?:\s+HWaddr\s+\b([0-9a-f:?]+))?", ["name", "type", "mac_addr"], "encap:")?
+            Pattern.new(r"(?i)^(\S+):\s+flags=([0-9a-f]+)<(\S+)?>\s+mtu\s+([0-9]+)", ["name", "flags", "state", "mtu"], "flags=")?
+            Pattern.new(r"(?i)^(\S+):\s+flags=([0-9a-f]+)<(\S+)?>\s+metric\s+([0-9]+)\s+mtu\s+([0-9]+)", ["name", "flags", "state", "metric", "mtu"], "metric")?
+        ]
+        ipv4: [
+            Pattern.new("(?i)inet\\saddr:($QUAD)(?:\\s+P-t-P:\\S+)?(?:\\s+Bcast:($QUAD))?\\s+Mask:($QUAD)", ["address", "broadcast", "mask"], "addr:")?
+            Pattern.new("(?i)inet\\s($QUAD)\\s+netmask\\s+($QUAD)(?:\\s+broadcast\\s+($QUAD))?", ["address", "mask", "broadcast"], "netmask")?
+            Pattern.new("(?i)inet\\s($QUAD)\\s+netmask\\s+(0x\\S+)(?:\\s+broadcast\\s+($QUAD))?", ["address", "mask", "broadcast"], "netmask")?
+            Pattern.new("(?i)inet\\s($QUAD)/(\\d+)(?:\\s+broadcast\\s+($QUAD))?", ["address", "mask", "broadcast"], "/")?
+            Pattern.new("(?i)inet\\s($QUAD)\\s-->\\s(?:$QUAD)\\snetmask\\s(\\S*)", ["address", "mask"], "-->")?
+        ]
+        ipv6: [
+            Pattern.new(r"(?i)inet6\saddr:\s+(\S+)/([0-9]+)\s+Scope:(\S+)", ["address", "mask", "scope"], "scope:")?
+            Pattern.new(r"(?i)inet6\s+(\S+)\s+prefixlen\s+([0-9]+)\s+scopeid\s+(\w[^\Wx]*x\w+)<(link|host|global)>", ["address", "mask", "scope", "type"], "scopeid")?
+            Pattern.new(r"(?i)^\s*inet6\s(.*?)(?:%(\w+\d))?\sprefixlen\s(\d+).*?(?=scopeid|$)(?:scopeid\s(0x\w+))?", ["address", "scope_id", "mask", "scope"], "prefixlen")?
+        ]
+        lane: [
+            Pattern.new(r"(?i)lane\s(\d+):\sRX\spower:\s(\S+)\smW\s\((\S+)\sdBm\)\sTX\sbias:\s(\S+)", ["lane", "rx_power_mw", "rx_power_dbm", "tx_bias_ma"], "lane")?
+        ]
+        other: [
+            Pattern.new(r"(?i)(?:^\w+\s|\W(?<!\w\s))((?:\w+\s)+)(?:\s+)?MTU:([0-9]+)\s+Metric:([0-9]+)", ["state", "mtu", "metric"], "mtu:")?
+            Pattern.new(r"(?i)RX\spackets:([0-9]+)\s+errors:([0-9]+)\s+dropped:([0-9]+)\s+overruns:([0-9]+)\s+frame:([0-9]+)", ["rx_packets", "rx_errors", "rx_dropped", "rx_overruns", "rx_frame"], "packets:")?
+            Pattern.new(r"(?i)TX\spackets:([0-9]+)\s+errors:([0-9]+)\s+dropped:([0-9]+)\s+overruns:([0-9]+)\s+carrier:([0-9]+)", ["tx_packets", "tx_errors", "tx_dropped", "tx_overruns", "tx_carrier"], "packets:")?
+            Pattern.new(r"(?i)^\W+RX\sbytes:(\d+)\s+\(.*\)\s+TX\sbytes:(\d+)\s+\(.*\)", ["rx_bytes", "tx_bytes"], "bytes:")?
+            Pattern.new(r"(?i)collisions:([0-9]+)\s+txqueuelen:[0-9]+", ["tx_collisions"], "collisions:")?
+            Pattern.new(r"(?i)(?<!\S)[a-z]+\s+(?:([0-9a-f:?]+)\s+|[0-9a-f-]+\s+)?txqueuelen\s+[0-9]+\s+\((\S(?:\S*\s)?\S+)\)", ["mac_addr", "type"], "txqueuelen")?
+            Pattern.new(r"(?i)RX\spackets\s([0-9]+)\s+bytes\s+(\d+)\s+.*", ["rx_packets", "rx_bytes"], "packets")?
+            Pattern.new(r"(?i)RX\serrors\s([0-9]+)\s+dropped\s+([0-9]+)\s+overruns\s+([0-9]+)\s+frame\s+([0-9]+)", ["rx_errors", "rx_dropped", "rx_overruns", "rx_frame"], "errors")?
+            Pattern.new(r"(?i)TX\spackets\s([0-9]+)\s+bytes\s+(\d+)\s+.*", ["tx_packets", "tx_bytes"], "packets")?
+            Pattern.new(r"(?i)TX\serrors\s([0-9]+)\s+dropped\s+([0-9]+)\s+overruns\s+([0-9]+)\s+carrier\s+([0-9]+)\s+collisions\s+([0-9]+)", ["tx_errors", "tx_dropped", "tx_overruns", "tx_carrier", "tx_collisions"], "errors")?
+            Pattern.new("(?i)(?:ether|lladdr)\\s+$mac", ["mac_addr"], "")?
+            Pattern.new(r"(?i)status:\s(\w+)", ["status"], "status:")?
+            Pattern.new("(?i)nd6\\soptions=$hex<(\\S+)>", ["nd6_options", "nd6_flags"], "nd6")?
+            Pattern.new(r"(?i)plugged:\s(.+)", ["plugged"], "plugged:")?
+            Pattern.new(r"(?i)^\s*vendor:\s((?:(?!\sPN:\s).)+)\sPN:\s((?:(?!\sSN:\s).)+)\sSN:\s((?:(?!\sDATE:\s).)+)\sDATE:\s(.+)", ["vendor", "vendor_pn", "vendor_sn", "vendor_date"], "vendor:")?
+            Pattern.new(r"(?i)^\s*module\stemperature:\s(.+)\svoltage:\s(.+)", ["module_temperature", "module_voltage"], "temperature:")?
+            Pattern.new("(?i)hwaddr\\s$mac(?:\\s+media:\\s(.+)\\s<([^<]+)>)?", ["hw_address", "media", "media_flags"], "hwaddr")?
+            Pattern.new(r"(?i)^\s*media:\s(.+)(?:\s<([^<]+)>)", ["media", "media_flags"], "media:")?
+            Pattern.new(r"(?i)^\s*media:\s([^<\s](?:[^<]*[^<\s])?)\s*$", ["media"], "media:")?
+            Pattern.new(r"(?i)^\s*RX:\s+(\S.*)\sTX:\s(.+)", ["rx_power", "tx_pwer"], "rx:")?
+            Pattern.new("(?i)options=$hex<([^<]+)>", ["options", "options_flags"], "options=")?
+        ]
+    }
+}
+
+priv fn first_match(mut list: Vec<Pattern>, d: [u8], low: [u8], limit: u64) -> Option<Record> {
+    for i in 0..list.len() {
+        let r = list[i].object(d, low, limit)
+        if r.is_some() { return r }
+    }
+    .None
+}
+
+priv struct Interface {
+    r: Record
+    ipv4: Vec<Value> = []
+    ipv6: Vec<Value> = []
+    lanes: Vec<Value> = []
+    hex_flags: bool
+}
+
+/// `ifconfig`
+fn parse_ifconfig(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let p = Patterns.new()?
+    // Addresses in front of the first interface go to that interface.
+    let next = blank_interface()
+    for l in lines(d) {
+        let line = line_text(d, l)
+        if line.len() == 0 { continue }
+        let low = lower(line)
+        let found: Option<Record> = .None
+        let hex = true
+        for i in 0..3 {
+            found = p.header[i].object(line, low, 0)
+            // Linux prints the flags in decimal, and two spaces in front of the MTU.
+            if found.is_some() { hex = !(i == 1 && has(low, ">  mtu")); break }
+        }
+        if found is .Some(h) {
+            if next.r.text_of("name").is_some() { finish_interface(std.mem.replace(mut next, blank_interface()), raw, mut out)? }
+            merge(mut next.r, h)
+            next.hex_flags = hex
+            continue
+        }
+        let indent = line.len() - trim_start(line).len()
+        // The last address of each kind is also part of the interface itself.
+        let v4 = first_match(mut p.ipv4, line, low, indent)
+        if v4 is .Some(a) {
+            for (from, to) in [("address", "ipv4_addr"), ("mask", "ipv4_mask"), ("broadcast", "ipv4_bcast")] {
+                if a.find(from) is .Some(i) { next.r.set(to, a.vals[i].clone()) }
+            }
+            next.ipv4.push(.Obj(a.clone()))
+            continue
+        }
+        if first_match(mut p.ipv6, line, low, indent) is .Some(a) {
+            for i in 0..a.keys.len() {
+                next.r.set(if a.keys[i] == "address" { "ipv6_addr" } else { "ipv6_${a.keys[i]}" }, a.vals[i].clone())
+            }
+            next.ipv6.push(.Obj(a.clone()))
+            continue
+        }
+        if first_match(mut p.lane, line, low, indent) is .Some(a) { next.lanes.push(.Obj(a.clone())); continue }
+        if first_match(mut p.other, line, low, indent) is .Some(a) { merge(mut next.r, a) }
+    }
+    if next.r.text_of("name").is_some() { finish_interface(move next, raw, mut out)? }
+}
+
+priv fn blank_interface() -> Interface {
+    let r = Record {}
+    for k in FIELDS { r.add(k, .Null) }
+    Interface { r, hex_flags: false }
+}
+
+priv fn merge(mut r: Record, more: Record) {
+    for i in 0..more.keys.len() { r.set(more.keys[i], more.vals[i].clone()) }
+}
+
+priv fn finish_interface(move f: Interface, raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let r = std.mem.replace(mut f.r, Record {})
+    if !raw {
+        for k in NUMBERS { r.make_int(k) }
+        if r.text_of("flags") is .Some(s) { r.set("flags", if f.hex_flags { hex_number(s) } else { to_int(s) }) }
+        if r.text_of("nd6_options") is .Some(s) { r.set("nd6_options", hex_number(s)) }
+        if r.text_of("ipv4_mask") is .Some(s) { r.set("ipv4_mask", .Str(quad_mask(s)?)) }
+        for k in ["state", "media_flags", "nd6_flags", "options_flags"] {
+            if r.text_of(k) is .Some(s) {
+                let items: Vec<Value> = []
+                for p in split_on(s, ",") { items.push(.Str(s[p.a..p.b].clone())) }
+                r.set(k, .List(items))
+            }
+        }
+    }
+    let ipv4 = std.mem.replace(mut f.ipv4, [])
+    let ipv6 = std.mem.replace(mut f.ipv6, [])
+    let lanes = std.mem.replace(mut f.lanes, [])
+    if ipv4.len() > 0 { r.set("ipv4", converted(ipv4, raw)?) }
+    if ipv6.len() > 0 { r.set("ipv6", converted(ipv6, raw)?) }
+    if lanes.len() > 0 { r.set("lanes", converted(lanes, raw)?) }
+    out.record(move r)?
+}
+
+/// Addresses and lanes with their numbers converted.
+priv fn converted(list: Vec<Value>, raw: bool) -> Value fails { Bad } {
+    let items: Vec<Value> = []
+    for v in list {
+        let r = match v {
+            .Obj(o) => o.clone()
+            _ => Record {}
+        }
+        if !raw {
+            if r.find("scope").is_some() { r.make_int("mask") }
+            else if r.text_of("mask") is .Some(s) { r.set("mask", .Str(quad_mask(s)?)) }
+            r.make_int("lane")
+            for k in ["rx_power_mw", "rx_power_dbm", "tx_bias_ma"] { r.make_float(k) }
+        }
+        items.push(.Obj(move r))
+    }
+    .List(items)
+}
+
+priv fn hex_number(d: [u8]) -> Value {
+    let n: u64 = 0
+    for c in d {
+        if !is_hex(c) || n >> 60 > 0 { return .Null }
+        n = n * 16 + hex_digit(c)
+    }
+    .Num("$n")
+}
+
+/// `0xffffff00` and `24` as `255.255.255.0`.
+priv fn quad_mask(s: str) -> str fails { Bad } {
+    let d = std.bytes.of_str(s)
+    if d.len() == 0 || has(d, ".") { return owned(d) }
+    if starts(d, "0x") {
+        let out: str = ""
+        let i: u64 = 2
+        while i < d.len() {
+            if !is_hex(d[i]) || (i + 1 < d.len() && !is_hex(d[i + 1])) { fail Bad {} }
+            if i > 2 { out.push(".") }
+            out.push_u64(if i + 1 < d.len() { hex_digit(d[i]) * 16 + hex_digit(d[i + 1]) } else { hex_digit(d[i]) })
+            i += 2
+        }
+        // A single byte has no point in it, and is read as a prefix length below.
+        if out.contains(".") { return out }
+        d = std.bytes.of_str(out)
+    }
+    let bits = if digits_end(d, 0) == d.len() && d.len() <= 9 { std.num.parse_u64(owned(d)) ?? 99 } else { 99 }
+    if bits > 32 { fail Bad {} }
+    let mask: u64 = if bits == 0 { 0 } else { (0xffff_ffff << (32 - bits)) & 0xffff_ffff }
+    "${mask >> 24}.${(mask >> 16) & 255}.${(mask >> 8) & 255}.${mask & 255}"
+}

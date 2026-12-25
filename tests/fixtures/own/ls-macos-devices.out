@@ -1,0 +1,4 @@
+total 0
+crw-rw-rw-  1 root  wheel  0x3000002 Dec  1 10:00 null
+brw-r-----  1 root  operator  0x1000004 Dec  1 10:00 disk1s4
+-rw-r--r--@ 1 user  staff  1.5K Mar  2  2020 naïve

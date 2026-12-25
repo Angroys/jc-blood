@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: MIT
+/// Tables with a header line: `ps`, `df`, `du` and `lsof`.
+namespace jc
+
+/// One object for a row whose cells are never blank. The last column keeps its spaces.
+fn simple_row(names: Vec<str>, row: [u8], mut words: Vec<Span>) -> Record {
+    if names.len() == 0 { return Record {} }
+    let d = trim(row)
+    split_into(d, names.len() - 1, mut words)
+    let r = Record {}
+    for i in 0..std.num.min(names.len(), words.len()) { r.set(names[i], text(d[words[i].a..words[i].b])) }
+    r
+}
+
+fn names_of(header: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in split(header) { out.push(owned(header[w.a..w.b])) }
+    out
+}
+
+/// Column positions of a table that can have blank cells.
+pub struct Columns {
+    pub names: Vec<str>
+    /// Where each column but the last ends, in terminal cells or in bytes.
+    ends: Vec<u64> = []
+    bytes: bool
+}
+
+/// With `bytes`, columns are padded to a number of bytes. Otherwise to a number of terminal cells.
+fn Columns.new(header: [u8], bytes: bool) -> Columns {
+    let words = if bytes { split_ascii(header) } else { split(header) }
+    let c = Columns { names: [], bytes }
+    for w in words { c.names.push(owned(header[w.a..w.b])) }
+    for i in 1..words.len() {
+        let at = words[i].a
+        c.ends.push((if bytes { at } else { cells_before(header, at) }) - 1)
+    }
+    c
+}
+
+/// Words between ASCII spaces only.
+priv fn split_ascii(d: [u8]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u64 = 0
+    for i in 0..d.len() + 1 {
+        if i < d.len() && !(d[i] < 128 && space_at(d, i) > 0) { continue }
+        if i > from { out.push(Span { a: from, b: i }) }
+        from = i + 1
+    }
+    out
+}
+
+priv fn cells_before(d: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < at {
+        n += cells(char_at(d, i))
+        i += char_len(d[i])
+    }
+    n
+}
+
+/// Byte offset of the character drawn at every cell.
+priv fn cell_offsets(d: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < d.len() {
+        for _k in 0..cells(char_at(d, i)) { out.push(i) }
+        i += char_len(d[i])
+    }
+    out
+}
+
+priv fn is_ascii(d: [u8]) -> bool {
+    for c in d { if c >= 128 { return false } }
+    true
+}
+
+priv fn Columns.space(c: Columns, d: [u8], at: u64) -> bool {
+    if c.bytes { d[at] < 128 && space_at(d, at) > 0 } else { space_at(d, at) > 0 }
+}
+
+/// The object for one row. A row is cut from the right: each cut starts at the end of its column
+/// and moves left to the nearest space. Blank cells are null.
+fn Columns.row(c: Columns, d: [u8]) -> Record {
+    let map: Vec<u64> = []
+    let mapped = !c.bytes && !is_ascii(d)
+    if mapped { map = cell_offsets(d) }
+    let length = if mapped { map.len() } else { d.len() }
+    // Cuts from right to left. -1 lies before the row.
+    let cuts: Vec<i64> = []
+    let blank: u64 = 0
+    let k = c.ends.len()
+    while k > 0 {
+        k -= 1
+        let end = c.ends[k]
+        if end >= length { blank += 1; continue }
+        let at = (if mapped { map[end] } else { end }).to_i64()
+        if cuts.len() > 0 && at >= cuts[cuts.len() - 1] {
+            at = cuts[cuts.len() - 1]
+            if at > 0 { at = left_of(c, d, at) }
+        }
+        while at > 0 && !c.space(d, at.to_u64()) { at = left_of(c, d, at) }
+        if at == 0 && !c.space(d, 0) { at = -1 }
+        if cuts.len() == 0 || at != cuts[cuts.len() - 1] { cuts.push(at) }
+    }
+    let r = Record {}
+    let from: u64 = 0
+    let col: u64 = 0
+    let i = cuts.len()
+    while i > 0 {
+        i -= 1
+        let at = cuts[i]
+        if at >= 0 {
+            c.put(mut r, col, d[from..std.num.max(from, at.to_u64())])
+            from = at.to_u64() + (if c.bytes { 1 } else { char_len(d[at.to_u64()]) })
+        } else { c.put(mut r, col, "") }
+        col += 1
+    }
+    c.put(mut r, col, d[from..])
+    col += 1
+    for _i in 0..blank { c.put(mut r, col, ""); col += 1 }
+    r
+}
+
+priv fn left_of(c: Columns, d: [u8], at: i64) -> i64 {
+    if c.bytes { at - 1 } else { char_before(d, at.to_u64()).to_i64() }
+}
+
+priv fn Columns.put(c: Columns, mut r: Record, col: u64, cell: [u8]) {
+    if col >= c.names.len() { return }
+    let v = if c.bytes { trim_ascii(cell) } else { trim(cell) }
+    r.set(c.names[col], if v.len() == 0 { .Null } else { text(v) })
+}
+
+priv fn trim_ascii(d: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b = d.len()
+    while a < b && d[a] < 128 && space_at(d, a) > 0 { a += 1 }
+    while b > a && d[b - 1] < 128 && space_at(d, b - 1) > 0 { b -= 1 }
+    d[a..b]
+}
+
+/// `ps`
+fn parse_ps(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ls = lines(d)
+    let header = lower(line_text(d, ls[0]))
+    let names = names_of(header)
+    let pid_end = user_pid_header(header)
+    let words: Vec<Span> = []
+    for i in 1..ls.len() {
+        let row = line_text(d, ls[i])
+        let r = if pid_end is .Some(end) { user_pid_row(names, row, end) ?? simple_row(names, row, mut words) }
+            else { simple_row(names, row, mut words) }
+        if !raw {
+            r.rename("%cpu", "cpu_percent")
+            r.rename("%mem", "mem_percent")
+            for k in ["pid", "ppid", "c", "vsz", "rss"] { r.make_int(k) }
+            r.make_float("cpu_percent")
+            r.make_float("mem_percent")
+            let tty = r.text_of("tty") ?? ""
+            if tty == "?" || tty == "??" { r.set("tty", .Null) }
+            if (r.text_of("tt") ?? "") == "??" { r.set("tt", .Null) }
+        }
+        out.record(move r)?
+    }
+}
+
+/// Where the PID column ends, if the table starts with the user and the pid.
+priv fn user_pid_header(h: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < h.len() && h[i] == ' ' { i += 1 }
+    if starts(h[i..], "user") { i += 4 } else if starts(h[i..], "uid") { i += 3 } else { return .None }
+    let gap = i
+    while i < h.len() && h[i] == ' ' { i += 1 }
+    if i < gap + 2 || !starts(h[i..], "pid") { return .None }
+    i += 3
+    if i == h.len() || h[i] == ' ' { .Some(i) } else { .None }
+}
+
+/// A row whose user name can contain spaces: the pid is the number that ends below the end of `PID`.
+priv fn user_pid_row(names: Vec<str>, row: [u8], pid_end: u64) -> Option<Record> {
+    let last = char_offset(row, pid_end - 1)?
+    if !is_digit(row[last]) { return .None }
+    let i: u64 = 0
+    while i < last {
+        if row[i] >= 128 && cells(char_at(row, i)) == 2 { return .None }
+        i += char_len(row[i])
+    }
+    let from = last
+    while from > 0 && is_digit(row[from - 1]) { from -= 1 }
+    let end = digits_end(row, last)
+    if from == 0 || row[from - 1] != ' ' || (end < row.len() && row[end] != ' ') { return .None }
+    let user = trim(row[..from])
+    if user.len() == 0 { return .None }
+    let r = Record {}
+    r.set(names[0], text(user))
+    r.set(names[1], text(row[from..end]))
+    let rest = trim(row[end..])
+    let words: Vec<Span> = []
+    split_into(rest, if names.len() > 3 { names.len() - 3 } else { 0 }, mut words)
+    for k in 0..words.len() {
+        if k + 2 < names.len() { r.set(names[k + 2], text(rest[words[k].a..words[k].b])) }
+    }
+    .Some(r)
+}
+
+/// `df`
+fn parse_df(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let table: Option<Columns> = .None
+    let width: u64 = 0
+    let posix = false
+    for l in lines(d) {
+        let row = line_text(d, l)
+        if !has_text(row) { continue }
+        let .Some(cols) = table else {
+            let header = replaced(with_byte(lower(row), '-', '_'), "mounted on", "mounted_on")
+            width = filesystem_width(header)
+            table = .Some(Columns.new(header, false))
+            continue
+        }
+        let field = filesystem_field(cols.names, row)
+        let long = cells_before(field, field.len()) > width
+        let r = if long {
+            // The name is wider than its column. Something as wide as the column takes its place.
+            let hash = std.crypto.sha256(field)
+            let filler: Vec<u8> = []
+            for b in hash { filler.push_hex(b.to_u64(), 2, .Lower) }
+            if filler.len() > width { filler.truncate(width) }
+            while filler.len() < width { filler.push(' ') }
+            let at = find(row, field) ?? 0
+            let fixed: Vec<u8> = Vec.with_capacity(row.len() + width)
+            fixed.push_bytes(row[..at])
+            fixed.push_bytes(filler)
+            fixed.push_bytes(row[at + field.len()..])
+            let r = cols.row(fixed)
+            if r.find("filesystem").is_some() { r.set("filesystem", text(field)) }
+            r
+        } else { cols.row(row) }
+        if !raw { process_df(mut r, mut posix) }
+        out.record(move r)?
+    }
+}
+
+priv fn filesystem_width(header: [u8]) -> u64 {
+    let i = char_offset(header, 10) ?? header.len()
+    let n: u64 = 9
+    while i < header.len() && header[i] == ' ' { i += 1; n += 1 }
+    n
+}
+
+/// The first field of a row. It can contain blanks, so its end is found by counting back from the
+/// percentage in front of the mount point.
+priv fn filesystem_field(names: Vec<str>, row: [u8]) -> [u8] from { row } {
+    let words: Vec<Span> = []
+    let i: u64 = 0
+    while i < row.len() {
+        while i < row.len() && (row[i] == ' ' || row[i] == '\t') { i += 1 }
+        let from = i
+        while i < row.len() && row[i] != ' ' && row[i] != '\t' { i += 1 }
+        if i > from { words.push(Span { a: from, b: i }) }
+    }
+    if names[0] == "filesystem" && names[names.len() - 1] == "mounted_on" && names.len() > 1 {
+        let values = names.len() - 2
+        for k in values..words.len() {
+            if k + 1 >= words.len() { break }
+            let w = row[words[k].a..words[k].b]
+            let n = digits_end(w, 0)
+            let percent = same(w, "-") || (n > 0 && n + 1 == w.len() && w[n] == '%')
+            if percent && row[words[k + 1].a] == '/' { return row[words[0].a..words[k - values].b] }
+        }
+    }
+    row[words[0].a..words[0].b]
+}
+
+priv fn process_df(mut r: Record, mut posix: bool) {
+    r.rename("avail", "available")
+    if r.find("use%").is_some() {
+        r.rename("use%", "use_percent")
+        posix = true
+    }
+    if r.find("iuse%").is_some() { posix = true }
+    r.rename("capacity", "capacity_percent")
+    r.rename("%iused", "iused_percent")
+    for i in 0..r.keys.len() {
+        if r.keys[i].contains("_blocks") { let k = r.keys[i].clone(); r.make_int(k) }
+    }
+    for k in ["use_percent", "capacity_percent", "iused_percent"] {
+        if r.text_of(k) is .Some(s) { r.set(k, text(rstrip_byte(s, '%'))) }
+    }
+    for k in ["size", "used", "available"] {
+        if r.text_of(k) is .Some(s) { r.set(k, size_to_int(s, posix)) }
+    }
+    for k in ["ifree", "iused"] {
+        if r.text_of(k) is .Some(s) && is_alpha(s.byte(s.len() - 1)) { r.set(k, size_to_int(s, posix)) }
+    }
+    for k in ["use_percent", "capacity_percent", "ifree", "iused", "iused_percent"] { r.make_int(k) }
+}
+
+/// `du`
+fn parse_du(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let names: Vec<str> = ["size", "name"]
+    let words: Vec<Span> = []
+    for l in lines(d) {
+        let row = line_text(d, l)
+        if row.len() == 0 { continue }
+        let r = Record {}
+        if find(row, "\t") is .Some(tab) {
+            r.add("size", text(strip_byte(row[..tab], ' ')))
+            r.add("name", text(row[tab + 1..]))
+        } else { r = simple_row(names, row, mut words) }
+        if !raw { r.make_int("size") }
+        out.record(move r)?
+    }
+}
+
+/// `lsof`
+fn parse_lsof(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let table: Option<Columns> = .None
+    // The column in front of USER, the end of the USER header, and whether that column is a number.
+    let before = Span { a: 0, b: 0 }
+    let user_end: u64 = 0
+    let number = false
+    for l in lines(d) {
+        let row = line_text(d, l)
+        if row.len() == 0 { continue }
+        let .Some(cols) = table else {
+            let header = with_byte(lower(row), '/', '_')
+            let c = Columns.new(header, true)
+            let words = split_ascii(header)
+            for i in 1..words.len() {
+                if user_end == 0 && c.names[i] == "user" {
+                    user_end = words[i].b
+                    before = words[i - 1]
+                    let n = c.names[i - 1].clone()
+                    number = n == "pid" || n == "tid" || n == "ppid" || n == "pgid"
+                }
+            }
+            table = .Some(move c)
+            continue
+        }
+        // A user name with spaces is joined with NUL bytes, which lsof never prints.
+        let name = if user_end > 0 { spaced_user(row, before, user_end, number) } else { Span { a: 0, b: 0 } }
+        let r = if name.b > name.a {
+            let joined: Vec<u8> = Vec.with_capacity(row.len())
+            for i in 0..row.len() { joined.push(if i >= name.a && i < name.b && row[i] == ' ' { 0 } else { row[i] }) }
+            let r = cols.row(joined)
+            for i in 0..r.keys.len() {
+                let k = r.keys[i].clone()
+                if r.text_of(k) is .Some(s) { r.set(k, text(with_byte(s, 0, ' '))) }
+            }
+            r
+        } else { cols.row(row) }
+        if !raw { for k in ["pid", "tid", "ppid", "pgid", "size_off", "node"] { r.make_int(k) } }
+        out.record(move r)?
+    }
+}
+
+priv fn blank(d: [u8], at: u64) -> bool { d[at] < 128 && space_at(d, at) > 0 }
+
+/// The user name of a row if it contains a space, otherwise an empty span.
+priv fn spaced_user(row: [u8], before: Span, user_end: u64, number: bool) -> Span {
+    let none = Span { a: 0, b: 0 }
+    let i = if number { before.b - 1 } else { before.a }
+    if i < row.len() && !blank(row, i) {
+        while i < row.len() && !blank(row, i) { i += 1 }
+    } else { i = before.b }
+    if i >= row.len() || !blank(row, i) { return none }
+    let lined_up = row.len() < user_end || (!blank(row, user_end - 1) && (user_end == row.len() || blank(row, user_end)))
+    if !lined_up || has(row, "\0") { return none }
+    let a = i + 1
+    let b = std.num.min(user_end, row.len())
+    while a < b && blank(row, a) { a += 1 }
+    while b > a && blank(row, b - 1) { b -= 1 }
+    if a < b && has(row[a..b], " ") { Span { a, b } } else { none }
+}

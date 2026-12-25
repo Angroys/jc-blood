@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+/// Dates in the formats jc knows, turned into seconds since 1970. Names of days and months are
+/// English only.
+namespace jc
+
+/// Time zone abbreviations that say nothing about UTC, and are dropped.
+const ZONES: str = """
+ A ACDT ACST ACT ACWST ADT AEDT AEST AET AFT AKDT AKST ALMT AMST AMT ANAST ANAT AQTT ART AST AT AWDT 
+ AWST AZOST AZOT AZST AZT AoE B BNT BOT BRST BRT BST BTT C CAST CAT CCT CDT CEST CET CHADT CHAST 
+ CHOST CHOT CHUT CIDST CIST CKT CLST CLT COT CST CT CVT CXT ChST D DAVT DDUT E EASST EAST EAT ECT EDT 
+ EEST EET EGST EGT EST ET F FET FJST FJT FKST FKT FNT G GALT GAMT GET GFT GILT GST GYT H HDT HKT 
+ HOVST HOVT HST I ICT IDT IOT IRDT IRKST IRKT IRST IST JST K KGT KOST KRAST KRAT KST KUYT L LHDT LHST 
+ LINT M MAGST MAGT MART MAWT MDT MHT MMT MSD MSK MST MT MUT MVT MYT N NCT NDT NFDT NFT NOVST NOVT NPT 
+ NRT NST NUT NZDT NZST O OMSST OMST ORAT P PDT PET PETST PETT PGT PHOT PHT PKT PMDT PMST PONT PST PT 
+ PWT PYST PYT Q QYZT R RET ROTT S SAKT SAMT SAST SBT SCT SGT SRET SRT SST SYOT T TAHT TFT TJT TKT TLT 
+ TMT TOST TOT TRT TVT U ULAST ULAT UYST UYT UZT V VET VLAST VLAT VOST VUT W WAKT WARST WAST WAT WEST 
+ WET WFT WGST WGT WIB WIT WITA WST WT X Y YAKST YAKT YAPT YEKST YEKT 
+"""
+
+/// Offsets that jc removes, as minutes.
+const OFFSETS: [i64; 35] = [
+    -720, -660, -600, -570, -540, -480, -420, -360, -300, -240, -180, -150, -120, -60,
+    60, 120, 180, 240, 270, 300, 330, 345, 360, 390, 420, 480, 525, 540, 600, 630, 660, 720, 780, 825, 840
+]
+
+const FORMATS: [str; 38] = [
+    "%a %b %d %H:%M:%S %Y"
+    "%a %b %d %H:%M:%S %Y %z"
+    "%a %b %d %I:%M:%S %p %Y"
+    "%Y-%m-%dT%H:%M:%S.%f%Z"
+    "%Y-%m-%dT%H:%M:%S.%f"
+    "%Y-%m-%dT%H:%M:%S%Z"
+    "%Y-%m-%dT%H:%M:%S"
+    "%Y-%m-%dT%H:%M:%S%z"
+    "%Y-%m-%dT%H:%M:%S.%f%z"
+    "%b %d %Y %H:%M:%S.%f UTC"
+    "%b %d %Y %H:%M:%S.%f"
+    "%b %d %Y %H:%M:%S UTC"
+    "%b %d %Y %H:%M:%S"
+    "%Y-%m-%d %H:%M"
+    "%m/%d/%Y %I:%M %p"
+    "%m/%d/%Y, %I:%M:%S %p"
+    "%m/%d/%Y, %I:%M:%S %p %Z"
+    "%m/%d/%Y, %I:%M:%S %p UTC%z"
+    "%A, %B %d, %Y %I:%M:%S %p"
+    "%Y/%m/%d-%H:%M:%S.%f"
+    "%Y/%m/%d-%H:%M:%S.%f%z"
+    "%Y-%m-%d %H:%M:%S%z"
+    "%d/%b/%Y:%H:%M:%S %z"
+    "%a %d %b %Y %I:%M:%S %p %Z"
+    "%a %d %b %Y %I:%M:%S %p"
+    "%a %d %b %Y %I:%M:%S %p %z"
+    "%a, %d %b %Y %H:%M:%S %Z"
+    "%A %d %B %Y %I:%M:%S %p %Z"
+    "%A %d %B %Y %I:%M:%S %p"
+    "%a %b %d %I:%M:%S %p %Z %Y"
+    "%a %b %d %H:%M:%S %Z %Y"
+    "%b %d %H:%M:%S %Y"
+    "%Y-%m-%d %H:%M:%S.%f %z"
+    "%Y-%m-%d %H:%M:%S"
+    "%Y-%m-%d %H:%M:%S %Z"
+    "%a %Y-%m-%d %H:%M:%S %Z"
+    "%a %d %b %Y %H:%M:%S %Z"
+    "%a %d %b %Y %H:%M:%S"
+]
+
+const MONTHS: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+const DAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+/// `naive` reads the date in the local time zone, `utc` is set only when the date says UTC.
+@derive(Copy)
+pub struct Epoch {
+    pub naive: Option<i64> = Option.None
+    pub utc: Option<i64> = Option.None
+}
+
+@derive(Copy)
+priv struct Civil { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64 }
+
+/// Reads dates. Loads the time zone when it is first needed, and remembers which format matched last.
+pub struct Dates {
+    zone: Option<time.TimeZone> = Option.None
+    last: u64 = 0
+}
+
+/// The zone that `TZ` names, or the system's zone when it is not set. UTC if it cannot be read, as
+/// the C library does.
+priv fn local_zone() -> time.TimeZone needs { std.sys.Env, std.sys.Fs } {
+    let name = std.sys.Env.var("TZ") ?? "/etc/localtime"
+    if name.starts_with(":") { name = name[1..].clone() }
+    if name.starts_with("/") {
+        try { time.TimeZone.parse(std.sys.Fs.read(name)?)? } catch {
+            std.sys.IoError { .. } => time.TimeZone.utc()
+            time.TzError { .. } => time.TimeZone.utc()
+        }
+    } else {
+        try { time.load_system(name)? } catch {
+            std.sys.IoError { .. } => time.TimeZone.utc()
+            time.TzError { .. } => time.TimeZone.utc()
+        }
+    }
+}
+
+fn Dates.read(mut dates: Dates, raw: [u8]) -> Epoch needs { std.sys.Env, std.sys.Fs } {
+    let digit = false
+    for c in raw { if is_digit(c) { digit = true } }
+    if !digit { return Epoch {} }
+    let utc = false
+    let d = normalized(raw, mut utc)
+    if d.len() > 100 { return Epoch {} }
+    let found = parse_as(d, FORMATS[dates.last])
+    if found.is_none() {
+        for i in 0..FORMATS.len() {
+            found = parse_as(d, FORMATS[i])
+            if found.is_some() { dates.last = i; break }
+        }
+    }
+    let .Some(c) = found else { return Epoch {} }
+    let secs = days_from_civil(c.year, c.month, c.day) * 86400 + c.hour * 3600 + c.minute * 60 + c.second
+    if dates.zone.is_none() { dates.zone = .Some(local_zone()) }
+    let .Some(zone) = dates.zone else { return Epoch {} }
+    let offset = match zone.resolve_local(secs) {
+        .Unique(z) => z.offset_secs
+        .Ambiguous { earlier, .. } => earlier.offset_secs
+        .Gap { before, .. } => before.offset_secs
+    }
+    Epoch { naive: .Some(secs - offset.to_i64()), utc: if utc { .Some(secs) } else { .None } }
+}
+
+fn Record.set_epoch(mut r: Record, name: str, e: Epoch) {
+    r.set(name, seconds(e.naive))
+    r.set("${name}_utc", seconds(e.utc))
+}
+
+priv fn seconds(s: Option<i64>) -> Value { if s is .Some(n) { .Num("$n") } else { .Null } }
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year } + 400
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468 - 146097
+}
+
+/// The date without its time zone, except UTC, and with at most six digits after the second.
+priv fn normalized(raw: [u8], mut utc: bool) -> Vec<u8> {
+    let d = replaced(raw, "Coordinated Universal Time", "UTC")
+    d = replaced(d, "Z", "UTC")
+    d = replaced(d, "GMT", "UTC")
+    if has(d, "UTC") {
+        utc = true
+        if has(d, "UTC+") || has(d, "UTC-") { utc = has(d, "UTC+0000") || has(d, "UTC-0000") }
+    } else if has(d, "+0000") || has(d, "-0000") || has(d, "+00:00") || has(d, "-00:00") {
+        utc = true
+        d = replaced(d, "+00:00", "+0000")
+    }
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let bare: Vec<u8> = []
+    for c in d { if c != '(' && c != ')' { bare.push(c) } }
+    for w in split(bare) {
+        let term = bare.view_of()[w.a..w.b]
+        if is_zone(term) { continue }
+        if out.len() > 0 { out.push(' ') }
+        out.push_bytes(term)
+    }
+    // A known offset at the end, written with a colon.
+    let n = out.len()
+    if n >= 6 && out[n - 3] == ':' && (out[n - 6] == '+' || out[n - 6] == '-') {
+        let m = clock_minutes(out.view_of()[n - 5..])
+        if m is .Some(v) && known_offset(if out[n - 6] == '-' { 0 - v } else { v }) { out.truncate(n - 6) }
+    }
+    shorten_fraction(mut out)
+    out
+}
+
+priv fn known_offset(minutes: i64) -> bool {
+    for m in OFFSETS { if m == minutes { return true } }
+    false
+}
+
+priv fn clock_minutes(d: [u8]) -> Option<i64> {
+    if !(is_digit(d[0]) && is_digit(d[1]) && is_digit(d[3]) && is_digit(d[4])) { return .None }
+    .Some((two(d, 0) * 60 + two(d, 3)).to_i64())
+}
+
+priv fn two(d: [u8], at: u64) -> u64 { (d[at] - '0').to_u64() * 10 + (d[at + 1] - '0').to_u64() }
+
+/// `hh:mm:ss.` followed by more than six digits keeps six.
+priv fn shorten_fraction(mut out: Vec<u8>) {
+    for i in 0..out.len() {
+        if out[i] != '.' || i < 8 || !is_digit(out[i - 1]) || out[i - 3] != ':' || out[i - 6] != ':' { continue }
+        let end = digits_end(out, i + 1)
+        if end <= i + 7 { continue }
+        let tail: Vec<u8> = out.slice(end, out.len())
+        out.truncate(i + 7)
+        out.push_bytes(tail)
+        return
+    }
+}
+
+priv fn is_zone(t: [u8]) -> bool {
+    if t.len() == 8 && starts(t, "UTC") && (t[3] == '+' || t[3] == '-') {
+        for i in 4..8 { if !is_digit(t[i]) { return false } }
+        let m = (two(t, 4) * 60 + two(t, 6)).to_i64()
+        return known_offset(if t[3] == '-' { 0 - m } else { m })
+    }
+    if t.len() > 5 || !is_alpha(t[0]) { return false }
+    let key: Vec<u8> = [' ']
+    key.push_bytes(t)
+    key.push(' ')
+    has(ZONES, key)
+}
+
+/// A number of one or two digits from `lo` to `hi`, preferring two.
+priv fn field(d: [u8], mut at: u64, lo: i64, hi: i64) -> Option<i64> {
+    if at + 1 < d.len() && is_digit(d[at]) && is_digit(d[at + 1]) {
+        let v = two(d, at).to_i64()
+        if v >= lo && v <= hi { at += 2; return .Some(v) }
+    }
+    if at < d.len() && is_digit(d[at]) {
+        let v = (d[at] - '0').to_i64()
+        if v >= lo { at += 1; return .Some(v) }
+    }
+    .None
+}
+
+priv fn name_in(d: [u8], mut at: u64, names: [str], full: bool) -> Option<i64> {
+    for i in 0..names.len() {
+        let n = if full { names[i].len() } else { 3 }
+        if at + n > d.len() { continue }
+        let ok = true
+        for k in 0..n { if d[at + k] | 32 != names[i].byte(k) { ok = false } }
+        if ok { at += n; return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+/// Reads `d` with a `strptime` format. The whole text has to match.
+priv fn parse_as(d: [u8], fmt: str) -> Option<Civil> {
+    let c = Civil { year: 1900, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
+    let at: u64 = 0
+    let i: u64 = 0
+    let pm: Option<bool> = .None
+    while i < fmt.len() {
+        let f = fmt.byte(i)
+        i += 1
+        if f == ' ' {
+            let from = at
+            while at < d.len() && space_at(d, at) > 0 { at += space_at(d, at) }
+            if at == from { return .None }
+            continue
+        }
+        if f != '%' {
+            if at >= d.len() || d[at] != f { return .None }
+            at += 1
+            continue
+        }
+        let kind = fmt.byte(i)
+        i += 1
+        match kind {
+            'a' => { let _ = name_in(d, mut at, DAYS, false)? }
+            'A' => { let _ = name_in(d, mut at, DAYS, true)? }
+            'b' => { c.month = name_in(d, mut at, MONTHS, false)? }
+            'B' => { c.month = name_in(d, mut at, MONTHS, true)? }
+            'd' => { c.day = field(d, mut at, 1, 31)? }
+            'm' => { c.month = field(d, mut at, 1, 12)? }
+            'H' => { c.hour = field(d, mut at, 0, 23)? }
+            'I' => { c.hour = field(d, mut at, 1, 12)? }
+            'M' => { c.minute = field(d, mut at, 0, 59)? }
+            'S' => { c.second = field(d, mut at, 0, 61)? }
+            'Y' => {
+                if at + 4 > d.len() || digits_end(d[..at + 4], at) != at + 4 { return .None }
+                c.year = (two(d, at) * 100 + two(d, at + 2)).to_i64()
+                at += 4
+            }
+            'f' => {
+                let end = std.num.min(digits_end(d, at), at + 6)
+                if end == at { return .None }
+                at = end
+            }
+            'p' => {
+                if at + 2 > d.len() || d[at + 1] | 32 != 'm' { return .None }
+                let half = d[at] | 32
+                if half != 'a' && half != 'p' { return .None }
+                pm = .Some(half == 'p')
+                at += 2
+            }
+            'Z' => {
+                if at + 3 > d.len() || !same(lower(d[at..at + 3]), "utc") { return .None }
+                at += 3
+            }
+            _ => {
+                if at + 5 > d.len() || (d[at] != '+' && d[at] != '-') { return .None }
+                let p = at + 1
+                if digits_end(d, p) < p + 2 { return .None }
+                p += 2
+                if d[p] == ':' { p += 1 }
+                if p + 2 > d.len() || digits_end(d[..p + 2], p) != p + 2 || d[p] > '5' { return .None }
+                at = p + 2
+            }
+        }
+    }
+    if at != d.len() || c.second > 59 || c.year < 1 { return .None }
+    if pm is .Some(late) { c.hour = c.hour % 12 + (if late { 12 } else { 0 }) }
+    let leap = c.year % 4 == 0 && (c.year % 100 != 0 || c.year % 400 == 0)
+    let longest: i64 = if c.month == 2 { if leap { 29 } else { 28 } } else if c.month == 4 || c.month == 6 || c.month == 9 || c.month == 11 { 30 } else { 31 }
+    if c.day > longest { return .None }
+    .Some(c)
+}
+
+test "dates" {
+    provide { std.sys.Host } {
+        let dates = Dates { zone: .Some(time.load_system("America/Los_Angeles")?) }
+        assert dates.read("Thu Mar 5 09:17:40 2020 -0800").naive == .Some(1583428660)
+        assert dates.read("Thu Mar 5 09:17:40 2020 -0800").utc.is_none()
+        assert dates.read("Thu Mar 5 09:17:40 2020 +0000").utc == .Some(1583399860)
+        assert dates.read("Wed Mar 24 11:11:30 UTC 2021").utc == .Some(1616584290)
+        assert dates.read("Tue Mar 23 16:12:11 PDT 2021").naive == .Some(1616541131)
+        assert dates.read("2019-08-13 18:13:43.555604315 -0400").naive == .Some(1565745223)
+        assert dates.read("2021-03-23 00:14").naive == .Some(1616483640)
+        assert dates.read("Wed Mar 24 06:16:19 PM UTC 2021").utc == .Some(1616609779)
+        assert dates.read("2020-03-05T09:17:40-08:00").naive == .Some(1583428660)
+        // The clock skips this time, and shows the next one twice.
+        assert dates.read("Sun Mar 14 02:30:00 2021").naive == .Some(1615717800)
+        assert dates.read("Sun Nov 7 01:30:00 2021").naive == .Some(1636273800)
+        assert dates.read("Tue Feb 30 16:12:11 2021").naive.is_none()
+        assert dates.read("3 days ago").naive.is_none()
+        assert dates.read("never").naive.is_none()
+    }
+}

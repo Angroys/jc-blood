@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: MIT
+/// `ls`, with and without `-l`.
+namespace jc
+
+priv fn among(c: u8, set: [u8]) -> bool {
+    for x in set { if x == c { return true } }
+    false
+}
+
+/// Whether the line starts with `ls -l` permissions.
+priv fn has_mode(d: [u8]) -> bool {
+    if d.len() < 10 || !among(d[0], "-dclpsbDCMnP?") { return false }
+    if unknown_mode(d) { return true }
+    for g in 0..3 {
+        let at = 1 + g * 3
+        if !among(d[at], "-r") || !among(d[at + 1], "-w") { return false }
+        if !among(d[at + 2], if g == 2 { "-xtT" } else { "-xsS" }) { return false }
+    }
+    true
+}
+
+/// `ls` prints a question mark for everything about an entry it could not look at.
+priv fn unknown_mode(d: [u8]) -> bool { d.len() >= 10 && among(d[0], "-dclpsbDCMnP?") && same(d[1..10], "?????????") }
+
+/// End of a number at `at` that can have separators and a unit (`4.0K`, `12MiB`), or 0.
+priv fn count_end(d: [u8], at: u64) -> u64 {
+    let i = digits_end(d, at)
+    if i == at { return 0 }
+    while i < d.len() {
+        let rest = d[i..]
+        let sep: u64 = if among(d[i], ".,'") { 1 } else if starts(rest, "\u{a0}") { 2 }
+            else if starts(rest, "\u{2019}") || starts(rest, "\u{202f}") { 3 } else { 0 }
+        if sep == 0 { break }
+        let end = digits_end(d, i + sep)
+        if end == i + sep { break }
+        i = end
+    }
+    if i < d.len() && among(d[i], "kKMGTPEZYRQ") { i += 1 }
+    if starts(d[i..], "iB") { i += 2 } else if starts(d[i..], "B") { i += 1 }
+    i
+}
+
+priv fn is_total(d: [u8]) -> bool { starts(d, "total ") && count_end(d, 6) == d.len() }
+
+/// The input and its lines.
+priv struct Listing { ls: Vec<Line> }
+
+priv fn Listing.get(l: Listing, d: [u8], i: u64) -> [u8] from { d } { line_text(d, l.ls[i]) }
+
+/// Whether line `i` is the `name:` line in front of a folder. `first` says that no line comes
+/// before it.
+priv fn Listing.is_header(l: Listing, d: [u8], i: u64) -> bool {
+    let line = l.get(d, i)
+    if line.len() == 0 || line[line.len() - 1] != ':' { return false }
+    if i > 0 && l.ls[i - 1].a != l.ls[i - 1].b { return false }
+    let last = i + 1 == l.ls.len()
+    if !last && is_total(l.get(d, i + 1)) { return true }
+    // macOS prints no total for an empty folder.
+    if i > 0 && (last || l.ls[i + 1].a == l.ls[i + 1].b) { return true }
+    !has_mode(line)
+}
+
+priv fn Listing.all_long(l: Listing, d: [u8], start: u64) -> bool {
+    let after_header = false
+    for i in start..l.ls.len() {
+        let line = l.get(d, i)
+        if line.len() == 0 { after_header = false; continue }
+        if l.is_header(d, i) { after_header = true; continue }
+        if after_header && is_total(line) { after_header = false; continue }
+        after_header = false
+        if !has_mode(line) { return false }
+    }
+    true
+}
+
+/// `ls`
+fn parse_ls(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let l = Listing { ls: lines(d) }
+    let count = l.ls.len()
+    let start: u64 = 0
+    let parent = ""
+    let total = false
+    if l.is_header(d, 0) {
+        parent = folder(l.get(d, 0))
+        start = 1
+        if count > 1 && is_total(l.get(d, 1)) { start = 2; total = true }
+    } else if is_total(l.get(d, 0)) {
+        start = 1
+        total = true
+    }
+    // Empty folders at the top say nothing about the format.
+    let long_start = start
+    let long_parent = parent.clone()
+    let long_total = total
+    if parent.len() > 0 {
+        while long_start + 1 < count && l.get(d, long_start).len() == 0 && l.is_header(d, long_start + 1) {
+            long_parent = folder(l.get(d, long_start + 1))
+            long_start += 2
+            long_total = long_start < count && is_total(l.get(d, long_start))
+            if long_total { long_start += 1 }
+        }
+    }
+    let long = if long_start < count { has_mode(l.get(d, long_start)) && (long_total || l.all_long(d, long_start)) } else { total }
+    if long { l.long(d, long_start, long_parent, raw, mut out)? } else { l.plain(d, start, parent, total, mut out)? }
+}
+
+priv fn folder(line: [u8]) -> str { owned(line[..line.len() - 1]) }
+
+priv fn Listing.plain(l: Listing, d: [u8], from: u64, first_parent: str, total: bool, mut out: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let start = from
+    let parent = first_parent.clone()
+    if total && start < l.ls.len() {
+        // `total 5` is a file name here, unless the entries start with a number (`ls -s`).
+        let next = l.get(d, start)
+        let i: u64 = 0
+        while i < next.len() && next[i] == ' ' { i += 1 }
+        let end = count_end(next, i)
+        if next.len() > 0 && !(end > 0 && end < next.len() && next[end] == ' ') { start -= 1 }
+    }
+    let header_next = false
+    for i in start..l.ls.len() {
+        let line = l.get(d, i)
+        if line.len() == 0 { header_next = true; continue }
+        if header_next && line[line.len() - 1] == ':' {
+            parent = folder(line)
+            header_next = false
+            continue
+        }
+        if header_next { out.warn("Newline characters detected. Filenames probably corrupted. Use ls -l or -b instead.") }
+        let r = Record {}
+        r.add("filename", text(line))
+        if parent.len() > 0 { r.add("parent", .Str(parent.clone())) }
+        out.record(move r)?
+    }
+}
+
+/// End of `n` fields separated by spaces or tabs, including the space after them, or `None`.
+priv fn after_fields(d: [u8], n: u64) -> Option<u64> {
+    let i: u64 = 0
+    for _k in 0..n {
+        let from = i
+        while i < d.len() && d[i] != ' ' && d[i] != '\t' { i += 1 }
+        if i == from || i == d.len() { return .None }
+        while i < d.len() && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    }
+    .Some(i)
+}
+
+priv fn field_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && d[i] != ' ' && d[i] != '\t' { i += 1 }
+    i
+}
+
+const FLAGS: str = " arch compressed dataless datavault hidden nodump opaque restricted sappnd schg sunlnk uappnd uarch uchg uunlnk offline rdonly reparse snapshot sparse system "
+
+/// The span of the file flags that `ls -O` prints after the group.
+priv fn flags_span(d: [u8]) -> Option<Span> {
+    let at = after_fields(d, 4)?
+    let end = field_end(d, at)
+    let next = end
+    while next < d.len() && (d[next] == ' ' || d[next] == '\t') { next += 1 }
+    if next == end || next == d.len() || !(is_digit(d[next]) || d[next] == '?') { return .None }
+    let s = d[at..end]
+    if !same(s, "-") {
+        for p in split_on(s, ",") {
+            if p.a == p.b || !FLAGS.contains(" ${owned(s[p.a..p.b])} ") { return .None }
+        }
+    }
+    .Some(Span { a: at, b: next })
+}
+
+/// macOS prints a device number as one value. Returns it as `major, minor`.
+priv fn split_device(d: [u8]) -> Option<Vec<u8>> {
+    if d[0] != 'b' && d[0] != 'c' { return .None }
+    let at = after_fields(d, 4)?
+    let end = field_end(d, at)
+    let s = d[at..end]
+    if end == d.len() || s.len() == 0 || s[0] != '0' || s.len() == 2 || (s.len() > 2 && s[1] != 'x') { return .None }
+    let n: u64 = 0
+    for i in 2..std.num.max(s.len(), 2) {
+        if !is_hex(s[i]) || n >> 60 > 0 { return .None }
+        n = n * 16 + hex_digit(s[i])
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(d[..at])
+    out.push_u64(n >> 24)
+    out.push_bytes(", ")
+    out.push_u64(n & 0xff_ffff)
+    out.push_bytes(d[end..])
+    .Some(out)
+}
+
+fn hex_digit(c: u8) -> u64 { (if is_digit(c) { c - '0' } else { (c | 32) - 'a' + 10 }).to_u64() }
+
+/// Whether the date is a number of seconds, which `ls` prints for years that do not fit.
+priv fn seconds_date(d: [u8], device: bool) -> bool {
+    let .Some(at) = after_fields(d, if device { 6 } else { 5 }) else { return false }
+    if at < d.len() && d[at] == '-' { at += 1 }
+    let end = digits_end(d, at)
+    end >= at + 17 && (end == d.len() || d[end] == ' ' || d[end] == '\t')
+}
+
+/// Words in the date: two for `2024-08-15 10:53`, otherwise three.
+priv fn date_words(d: [u8], device: bool) -> u64 {
+    let w = split(d)
+    let i: u64 = if device { 6 } else { 5 }
+    if w.len() <= i + 1 { return 3 }
+    let day = d[w[i].a..w[i].b]
+    let time = d[w[i + 1].a..w[i + 1].b]
+    let year: u64 = if day[0] == '-' { 1 } else { 0 }
+    let y = digits_end(day, year)
+    let ok = y >= year + 3 && day.len() == y + 6 && day[y] == '-' && digits_end(day, y + 1) == y + 3 && day[y + 3] == '-' && digits_end(day, y + 4) == y + 6
+    if ok && time.len() == 5 && digits_end(time, 0) == 2 && time[2] == ':' && digits_end(time, 3) == 5 { 2 } else { 3 }
+}
+
+/// `Aug 15 10:53` or `Aug 15 2024`, which is not converted.
+priv fn usual_date(d: [u8]) -> bool {
+    if d.len() < 5 || !is_alpha(d[0]) || !is_alpha(d[1]) || !is_alpha(d[2]) { return false }
+    let day = after_spaces(d, 3)
+    let end = std.num.min(digits_end(d, day), day + 2)
+    let i = after_spaces(d, end)
+    if day == 3 || end == day || i == end { return false }
+    let n: u64 = 0
+    while i < d.len() && (is_digit(d[i]) || d[i] == ':') { i += 1; n += 1 }
+    n >= 4
+}
+
+/// The offset after one or two spaces at `at`.
+priv fn after_spaces(d: [u8], at: u64) -> u64 {
+    let i = at
+    for _k in 0..2 { if i < d.len() { i += space_at(d, i) } }
+    i
+}
+
+/// Adds the lines that belong to the name of the last entry.
+priv fn join_name(mut r: Record, mut extra: Vec<u8>) {
+    if extra.len() == 0 { return }
+    let name = r.text_of("filename") ?? ""
+    name.push(owned(extra))
+    r.set("filename", .Str(name))
+    extra.clear()
+}
+
+priv fn Listing.long(l: Listing, d: [u8], start: u64, first_parent: str, raw: bool, mut out: Sink) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let parent = first_parent.clone()
+    let new_section = false
+    let date_width: u64 = 0
+    // The last entry waits until it is known that its name does not go on.
+    let last = Record {}
+    let seen = false
+    let extra: Vec<u8> = []
+    let dates = Dates {}
+    for i in start..l.ls.len() {
+        let line = l.get(d, i)
+        if l.is_header(d, i) {
+            parent = folder(line)
+            new_section = true
+            // The blank line in front of a header is not part of a name.
+            if i > 0 && l.get(d, i - 1).len() == 0 && extra.len() > 0 && extra[extra.len() - 1] == '\n' { extra.truncate(extra.len() - 1) }
+            join_name(mut last, mut extra)
+            continue
+        }
+        if new_section && (line.len() == 0 || is_total(line)) { new_section = false; continue }
+        if !new_section && !has_mode(line) {
+            if !seen { fail Bad {} }
+            extra.push('\n')
+            extra.push_bytes(line)
+            continue
+        }
+        new_section = false
+        if seen {
+            join_name(mut last, mut extra)
+            out.record(std.mem.replace(mut last, Record {}))?
+        }
+        seen = true
+        last = entry(line, parent, raw, mut date_width, mut dates)?
+    }
+    if seen {
+        join_name(mut last, mut extra)
+        out.record(move last)?
+    }
+}
+
+/// Field `i`, or null for an entry that `ls` could not look at.
+priv fn cell(d: [u8], f: Vec<Span>, i: u64, unknown: bool) -> Value fails { Bad } {
+    let v = word(d, f, i)?
+    if unknown { .Null } else { text(v) }
+}
+
+priv fn entry(line: [u8], parent: str, raw: bool, mut date_width: u64, mut dates: Dates) -> Record needs { std.sys.Env, std.sys.Fs } fails { Bad } {
+    let file_flags: Option<str> = .None
+    let changed: Vec<u8> = []
+    if flags_span(line) is .Some(s) {
+        file_flags = .Some(owned(trim_end(line[s.a..s.b])))
+        changed.push_bytes(line[..s.a])
+        changed.push_bytes(line[s.b..])
+    }
+    if split_device(if changed.len() > 0 { changed.view_of() } else { line }) is .Some(v) { changed = v.clone() }
+    let d = if changed.len() > 0 { changed.view_of() } else { line }
+    let unknown = unknown_mode(d)
+    let device = (d[0] == 'b' || d[0] == 'c') && !unknown
+    let one_word = unknown || seconds_date(d, device)
+    if date_width == 0 && !one_word { date_width = date_words(d, device) }
+    let words = if one_word { 1 } else { date_width }
+    let first_date: u64 = if device { 6 } else { 5 }
+
+    // The name is everything after the single space that follows the date.
+    let at: u64 = 0
+    let f: Vec<Span> = Vec.with_capacity(9)
+    while f.len() < first_date + words {
+        while at < d.len() && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+        if at == d.len() { break }
+        let end = field_end(d, at)
+        f.push(Span { a: at, b: end })
+        at = end
+    }
+    let r = Record { keys: Vec.with_capacity(10), vals: Vec.with_capacity(10) }
+    let name = if at < d.len() { d[at + 1..] } else { d[d.len()..] }
+    let arrow: Option<u64> = if d[0] == 'l' && !unknown { find(name, " -> ") } else { .None }
+    if arrow is .Some(a) {
+        r.add("filename", text(name[..a]))
+        r.add("link_to", text(name[a + 4..]))
+    } else { r.add("filename", text(name)) }
+    if parent.len() > 0 { r.add("parent", .Str(parent.clone())) }
+    r.add("flags", text(word(d, f, 0)?))
+    r.add("links", cell(d, f, 1, unknown)?)
+    r.add("owner", cell(d, f, 2, unknown)?)
+    r.add("group", cell(d, f, 3, unknown)?)
+    if file_flags is .Some(s) { r.add("file_flags", .Str(s.clone())) }
+    if device {
+        r.add("major_number", text(rstrip_byte(word(d, f, 4)?, ',')))
+        r.add("minor_number", text(word(d, f, 5)?))
+    } else { r.add("size", cell(d, f, 4, unknown)?) }
+    let date: str = ""
+    for i in first_date..std.num.max(f.len(), first_date) {
+        if i > first_date { date.push(" ") }
+        date.push(owned(d[f[i].a..f[i].b]))
+    }
+    r.add("date", if unknown { .Null } else { .Str(date.clone()) })
+    if raw { return r }
+
+    for k in ["links", "size", "major_number", "minor_number"] { r.make_int(k) }
+    if file_flags is .Some(s) {
+        let items: Vec<Value> = []
+        if s != "-" { for p in split_on(s, ",") { items.push(.Str(s[p.a..p.b].clone())) } }
+        r.set("file_flags", .List(items))
+    }
+    if !unknown && !usual_date(date) {
+        r.set_epoch("epoch", dates.read(date))
+    }
+    r
+}

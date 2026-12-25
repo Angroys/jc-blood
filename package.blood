@@ -1,0 +1,10 @@
+Package {
+    name: "jc"
+    version: "0.1.0"
+    entry: "jc.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

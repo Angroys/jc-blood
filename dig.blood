@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT
+/// `dig`
+namespace jc
+
+@derive(Copy, Eq)
+priv enum Section { Start, Header, Flags, Opt, Question, Authority, Answer, Additional, Footer, Axfr }
+
+priv struct Reply {
+    r: Record = Record {}
+    /// Lists that start again with the next record, although the reply already has one.
+    restart: Vec<str> = []
+}
+
+/// `dig`
+fn parse_dig(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let section: Section = .Start
+    let e = Reply {}
+    let dates = Dates {}
+    for l in lines(d) {
+        let line = line_text(d, l)
+        if line.len() == 0 { continue }
+        let comment = line[0] == ';'
+        if comment {
+            if starts(line, ";; Got answer:") { section = .Start; continue }
+            if starts(line, "; <<>> ") {
+                section = if has(lower(line), " axfr ") { .Axfr } else { .Start }
+                finish_reply(std.mem.replace(mut e, Reply {}), raw, mut dates, mut out)?
+                continue
+            }
+            if starts(line, ";; ->>HEADER<<-") {
+                section = .Header
+                finish_reply(std.mem.replace(mut e, Reply {}), raw, mut dates, mut out)?
+                let w = split(line)
+                let id = text(word(line, w, 7)?)
+                e.r.set("id", id)
+                e.r.set("opcode", text(rstrip_byte(word(line, w, 3)?, ',')))
+                e.r.set("status", text(rstrip_byte(word(line, w, 5)?, ',')))
+                continue
+            }
+            if starts(line, ";; flags:") { section = .Flags; set_flags(mut e.r, line)?; continue }
+            if starts(line, ";; OPT PSEUDOSECTION:") { section = .Opt; continue }
+            if starts(line, ";; QUESTION SECTION:") { section = .Question; continue }
+            if starts(line, ";; AUTHORITY SECTION:") { section = .Authority; e.restart.push("authority"); continue }
+            if starts(line, ";; ANSWER SECTION:") { section = .Answer; e.restart.push("answer"); continue }
+            if starts(line, ";; ADDITIONAL SECTION:") { section = .Additional; e.restart.push("additional"); continue }
+            if starts(line, ";; Query time:") { section = .Footer; set_footer(mut e.r, line)?; continue }
+            if starts(line, ";; QUERY SIZE:") {
+                let .Some(i) = find(line, ": ") else { fail Bad {} }
+                e.r.set("query_size", text(line[i + 2..]))
+                continue
+            }
+        }
+        match section {
+            .Opt => {
+                let opt = take_record(mut e.r, "opt_pseudosection")
+                set_opt(mut opt, line)?
+                e.r.set("opt_pseudosection", .Obj(move opt))
+            }
+            // Only the first line of the section is the question.
+            .Question => if e.r.find("question").is_none() {
+                let w = split(line)
+                let q = Record {}
+                q.add("name", text(lstrip_byte(word(line, w, 0)?, ';')))
+                q.add("class", text(word(line, w, 1)?))
+                q.add("type", text(word(line, w, 2)?))
+                e.r.set("question", .Obj(move q))
+            }
+            .Footer => set_footer(mut e.r, line)?
+            .Axfr => if !comment { add_answer(mut e, "axfr", line)? }
+            .Authority => if !comment { add_answer(mut e, "authority", line)? }
+            .Answer | .Start => if !comment { add_answer(mut e, "answer", line)? }
+            .Additional => if !comment { add_answer(mut e, "additional", line)? }
+            .Header | .Flags => {}
+        }
+    }
+    finish_reply(move e, raw, mut dates, mut out)?
+}
+
+/// Takes the object at `key` out of `r`, or a new one.
+priv fn take_record(mut r: Record, key: str) -> Record {
+    let .Some(i) = r.find(key) else { return Record {} }
+    match move std.mem.replace(mut r.vals[i], .Null) {
+        .Obj(o) => o
+        _ => Record {}
+    }
+}
+
+/// `;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1`
+priv fn set_flags(mut r: Record, line: [u8]) fails { Bad } {
+    let parts = split_on(line, ";")
+    if parts.len() < 4 { fail Bad {} }
+    let flags = line[parts[2].a..parts[2].b]
+    let fields = split_on(flags, ":")
+    if fields.len() < 2 { fail Bad {} }
+    let names = flags[fields[1].a..fields[1].b]
+    let items: Vec<Value> = []
+    for w in split(names) { items.push(text(names[w.a..w.b])) }
+    let counts = with_byte(with_byte(line[parts[3].a..parts[3].b], ',', ' '), ':', ' ')
+    let w = split(counts)
+    let last = text(word(counts, w, 7)?)
+    r.set("flags", .List(items))
+    r.set("query_num", text(word(counts, w, 1)?))
+    r.set("answer_num", text(word(counts, w, 3)?))
+    r.set("authority_num", text(word(counts, w, 5)?))
+    r.set("additional_num", last)
+}
+
+priv fn set_opt(mut opt: Record, line: [u8]) fails { Bad } {
+    if starts(line, "; EDNS:") {
+        // `; EDNS: version: 0, flags: do; udp: 4096`
+        let d = with_byte(line, ',', ' ')
+        let parts = split_on(d, ";")
+        if parts.len() < 3 { fail Bad {} }
+        let first = d.view_of()[parts[1].a..parts[1].b]
+        let rest = d.view_of()[parts[2].a..parts[2].b]
+        let w = split(first)
+        let udp = split(rest)
+        if w.len() < 4 || udp.len() == 0 { fail Bad {} }
+        let flags: Vec<Value> = []
+        for i in 4..w.len() { flags.push(text(first[w[i].a..w[i].b])) }
+        let edns = Record {}
+        edns.add("version", text(first[w[2].a..w[2].b]))
+        edns.add("flags", .List(flags))
+        edns.add("udp", text(rest[udp[udp.len() - 1].a..udp[udp.len() - 1].b]))
+        opt.set("edns", .Obj(move edns))
+    } else if starts(line, "; COOKIE:") {
+        opt.set("cookie", text(word(line, split(line), 2)?))
+    } else if starts(line, "; NSID:") {
+        // `; NSID: 67 70 64 ("gpd")`
+        let from: u64 = if rfind(line, "(\"") is .Some(i) { i + 2 } else { 0 }
+        let end = line.len()
+        while end > from && (line[end - 1] == '"' || line[end - 1] == ')') { end -= 1 }
+        opt.set("nsid", text(line[from..end]))
+    }
+}
+
+/// Adds `NAME TTL CLASS TYPE DATA` to the list at `key`.
+priv fn add_answer(mut e: Reply, key: str, line: [u8]) fails { Bad } {
+    let w: Vec<Span> = []
+    split_into(line, 4, mut w)
+    let data = word(line, w, 4)?
+    let axfr = key == "axfr"
+    if !axfr && data[0] == '"' && data[data.len() - 1] == '"' { data = if data.len() > 1 { data[1..data.len() - 1] } else { data[..0] } }
+    let a = Record { keys: Vec.with_capacity(5), vals: Vec.with_capacity(5) }
+    a.add("name", text(word(line, w, 0)?))
+    if axfr { a.add("ttl", text(word(line, w, 1)?)) }
+    a.add("class", text(word(line, w, 2)?))
+    a.add("type", text(word(line, w, 3)?))
+    if !axfr { a.add("ttl", text(word(line, w, 1)?)) }
+    a.add("data", text(data))
+    let fresh = false
+    if e.restart.len() > 0 {
+        for i in 0..e.restart.len() { if e.restart[i] == key { fresh = true } }
+        e.restart.clear()
+    }
+    let i = e.r.find(key) ?? e.r.keys.len()
+    if i == e.r.keys.len() || fresh {
+        e.r.set(key, .List([]))
+    }
+    push_to(mut e.r.vals[i], .Obj(move a))
+}
+
+priv fn push_to(mut list: Value, move item: Value) {
+    let items = match move std.mem.replace(mut list, .Null) {
+        .List(v) => v
+        _ => []
+    }
+    items.push(item)
+    list = .List(move items)
+}
+
+priv fn set_footer(mut r: Record, line: [u8]) fails { Bad } {
+    let key = if starts(line, ";; Query time:") { "query_time" } else if starts(line, ";; SERVER:") { "server" }
+        else if starts(line, ";; WHEN:") { "when" } else if starts(line, ";; MSG SIZE  rcvd:") { "rcvd" }
+        else if starts(line, ";; XFR size:") { "size" } else { fail Bad {} }
+    let at = (find(line, ":") ?? 0) + 1
+    let v = line[at..]
+    // Text after another colon belongs to the server and the date only.
+    if key != "server" && key != "when" { if find(v, ":") is .Some(i) { v = v[..i] } }
+    r.set(key, text(trim_start(v)))
+}
+
+priv fn finish_reply(move e: Reply, raw: bool, mut dates: Dates, mut out: Sink) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let r = std.mem.replace(mut e.r, Record {})
+    if r.keys.len() == 0 { return }
+    if !raw {
+        for k in ["id", "query_num", "answer_num", "authority_num", "additional_num", "rcvd", "query_size", "query_time"] { r.make_int(k) }
+        for k in ["axfr", "answer", "additional", "authority"] {
+            if r.find(k) is .Some(i) { ttl_numbers(mut r.vals[i]) }
+        }
+        if r.find("opt_pseudosection").is_some() {
+            let opt = take_record(mut r, "opt_pseudosection")
+            if opt.find("edns").is_some() {
+                let edns = take_record(mut opt, "edns")
+                edns.make_int("version")
+                edns.make_int("udp")
+                opt.set("edns", .Obj(move edns))
+            }
+            r.set("opt_pseudosection", .Obj(move opt))
+        }
+        if r.text_of("when") is .Some(w) { r.set_epoch("when_epoch", dates.read(w)) }
+    }
+    out.record(move r)?
+}
+
+priv fn ttl_numbers(mut list: Value) {
+    let items = match move std.mem.replace(mut list, .Null) {
+        .List(v) => v
+        _ => []
+    }
+    for v in mut items {
+        let one = match move std.mem.replace(mut v, .Null) {
+            .Obj(o) => o
+            _ => Record {}
+        }
+        one.make_int("ttl")
+        v = .Obj(move one)
+    }
+    list = .List(move items)
+}

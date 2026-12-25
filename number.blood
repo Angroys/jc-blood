@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: MIT
+/// Number conversions that give the same results as jc's `convert_to_int`, `convert_to_float` and
+/// `convert_size_to_int`.
+namespace jc
+
+/// `[+-]?(digits[.digits]|.digits)[eE][+-]?digits`, with whitespace allowed around it.
+priv fn is_exponent(raw: [u8]) -> bool {
+    let d = trim(raw)
+    let i: u64 = 0
+    if d.len() > 0 && (d[0] == '+' || d[0] == '-') { i = 1 }
+    let whole = digits_end(d, i)
+    let seen = whole > i
+    i = whole
+    if i < d.len() && d[i] == '.' {
+        let frac = digits_end(d, i + 1)
+        if !seen && frac == i + 1 { return false }
+        seen = true
+        i = frac
+    }
+    if !seen || i >= d.len() || (d[i] != 'e' && d[i] != 'E') { return false }
+    i += 1
+    if i < d.len() && (d[i] == '+' || d[i] == '-') { i += 1 }
+    let end = digits_end(d, i)
+    end > i && end == d.len()
+}
+
+/// Only the digits, points and minus signs of `d`.
+priv fn numeric_part(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    for c in d { if is_digit(c) || c == '-' || c == '.' { out.push(c) } }
+    out
+}
+
+/// A float of the shape `-?digits[.digits]`, where one side of the point may be empty.
+priv fn plain_float(d: [u8]) -> Option<f64> {
+    let from: u64 = if d.len() > 0 && d[0] == '-' { 1 } else { 0 }
+    let i = digits_end(d, from)
+    let seen = i > from
+    if i < d.len() && d[i] == '.' {
+        let frac = digits_end(d, i + 1)
+        seen = seen || frac > i + 1
+        i = frac
+    }
+    if !seen || i != d.len() { return .None }
+    // Digits on both sides, as every number parser accepts.
+    let s = owned(d[..from])
+    if d[from] == '.' { s.push("0") }
+    s.push(owned(d[from..]))
+    if d[d.len() - 1] == '.' { s.push("0") }
+    finite(s)
+}
+
+priv fn finite(s: str) -> Option<f64> {
+    let x = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+priv fn exponent_float(raw: [u8]) -> Option<f64> {
+    let d = trim(raw)
+    let neg = d[0] == '-'
+    let body = if d[0] == '-' || d[0] == '+' { d[1..] } else { d }
+    let s = if neg { "-" } else { "" }
+    if body[0] == '.' { s.push("0") }
+    for i in 0..body.len() {
+        if (body[i] == 'e' || body[i] == 'E') && body[i - 1] == '.' { s.push("0") }
+        s.push(owned(body[i..i + 1]))
+    }
+    finite(s)
+}
+
+/// The whole part of `x`, exactly.
+fn whole_number(x: f64) -> str {
+    let out: str = ""
+    if x.abs() < 9.0e18 {
+        out.push_i64(x.to_i64())
+        return out
+    }
+    let bits = x.to_bits()
+    let shift = ((bits >> 52) & 2047) - 1075
+    let digits: Vec<u8> = []
+    let m = (bits & 0xf_ffff_ffff_ffff) | (1 << 52)
+    while m > 0 {
+        digits.push((m % 10).to_u8())
+        m = m / 10
+    }
+    for _i in 0..shift {
+        let carry: u8 = 0
+        for k in 0..digits.len() {
+            let v = digits[k] * 2 + carry
+            digits[k] = v % 10
+            carry = v / 10
+        }
+        if carry > 0 { digits.push(carry) }
+    }
+    if x < 0.0 { out.push("-") }
+    for k in 0..digits.len() { out.push_u64(digits[digits.len() - 1 - k].to_u64()) }
+    out
+}
+
+fn to_int(d: [u8]) -> Value {
+    if (has(d, "e") || has(d, "E")) && is_exponent(d) {
+        return if exponent_float(d) is .Some(x) { .Num(whole_number(x)) } else { .Null }
+    }
+    let n = numeric_part(d)
+    let from: u64 = if n.len() > 0 && n[0] == '-' { 1 } else { 0 }
+    if n.len() > from && digits_end(n, from) == n.len() {
+        // Any number of digits, without leading zeros.
+        let i = from
+        while i + 1 < n.len() && n[i] == '0' { i += 1 }
+        let v = n.view_of()
+        if from == 1 && !(n[i] == '0') { return .Num("-${owned(v[i..])}") }
+        return .Num(owned(v[i..]))
+    }
+    if plain_float(n) is .Some(x) { .Num(whole_number(x)) } else { .Null }
+}
+
+fn to_float(d: [u8]) -> Value {
+    let x = if (has(d, "e") || has(d, "E")) && is_exponent(d) { exponent_float(d) } else { plain_float(numeric_part(d)) }
+    if x is .Some(v) { .Num(float_text(v)) } else { .Null }
+}
+
+/// The shortest text that reads back as `x`, laid out as Python's `repr` does.
+fn float_text(x: f64) -> str {
+    let s: str = ""
+    s.push_f64_shortest(x)
+    let e = s.find("e") ?? 0
+    if e > 0 {
+        let out = s[0..e].clone()
+        out.push("e")
+        let neg = s.byte(e + 1) == '-'
+        out.push(if neg { "-" } else { "+" })
+        let digits = s[(if neg { e + 2 } else { e + 1 })..].clone()
+        if digits.len() < 2 { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    // Python switches to an exponent below 0.0001.
+    if x != 0.0 && x.abs() < 0.0001 {
+        let neg = s.starts_with("-")
+        let d = std.bytes.of_str(s)
+        let i: u64 = if neg { 3 } else { 2 }
+        let zeros: u64 = 0
+        while d[i] == '0' { i += 1; zeros += 1 }
+        let v = d.view_of()
+        let out = if neg { "-" } else { "" }
+        out.push(owned(v[i..i + 1]))
+        if i + 1 < d.len() { out.push("."); out.push(owned(v[i + 1..])) }
+        out.push("e-")
+        if zeros + 1 < 10 { out.push("0") }
+        out.push_u64(zeros + 1)
+        return out
+    }
+    s
+}
+
+const UNITS: [u8; 8] = b"kmgtpezy"
+const DECIMAL_NAMES: [str; 8] = ["kilobyte", "megabyte", "gigabyte", "terabyte", "petabyte", "exabyte", "zettabyte", "yottabyte"]
+const BINARY_NAMES: [str; 8] = ["kibibyte", "mebibyte", "gibibyte", "tebibyte", "pebibyte", "exbibyte", "zebibyte", "yobibyte"]
+
+/// A size such as `42`, `1.5G` or `4Ki` in bytes. One-letter units are powers of 1024 when `posix`
+/// is set and of 1000 otherwise.
+fn size_to_int(raw: [u8], posix: bool) -> Value {
+    let clean: Vec<u8> = Vec.with_capacity(raw.len())
+    for c in trim(raw) { if c != ',' { clean.push(c) } }
+    let d = trim(clean)
+    let end = digits_end(d, 0)
+    if end == 0 { return .Null }
+    let fraction = false
+    if end + 1 < d.len() && d[end] == '.' && is_digit(d[end + 1]) {
+        end = digits_end(d, end + 1)
+        fraction = true
+    }
+    let unit = lower(trim(d[end..]))
+    for c in unit { if is_digit(c) { return .Null } }
+    if unit.len() == 0 || unit[0] == 'b' {
+        return if fraction { to_int(d[..end]) } else { .Num(plain_int(d[..end])) }
+    }
+    let u = owned(rstrip_byte(unit, 's'))
+    if u.len() == 1 && posix { u.push("ib") }
+    if u.len() == 2 && u.byte(1) == 'i' { u.push("b") }
+    if u.len() == 0 { return .Null }
+    let power: u64 = 0
+    let base: u64 = 1000
+    for i in 0..8 {
+        let binary = u == BINARY_NAMES[i] || (u.len() == 3 && u.byte(0) == UNITS[i] && u.ends_with("ib"))
+        if binary { base = 1024 }
+        if binary || u.byte(0) == UNITS[i] { power = i + 1; break }
+    }
+    if power == 0 { return .Null }
+    if fraction {
+        let x = plain_float(d[..end]) ?? 0.0
+        let factor: f64 = 1.0
+        for _i in 0..power { factor = factor * base.to_f64() }
+        return .Num(whole_number(x * factor))
+    }
+    // Whole numbers stay exact at any size.
+    let digits: Vec<u64> = []
+    for i in 0..end { digits.push((d[end - 1 - i] - '0').to_u64()) }
+    for _p in 0..power {
+        let carry: u64 = 0
+        for k in 0..digits.len() {
+            let v = digits[k] * base + carry
+            digits[k] = v % 10
+            carry = v / 10
+        }
+        while carry > 0 {
+            digits.push(carry % 10)
+            carry = carry / 10
+        }
+    }
+    let out: Vec<u8> = []
+    for k in 0..digits.len() { out.push('0' + digits[digits.len() - 1 - k].to_u8()) }
+    .Num(plain_int(out))
+}
+
+priv fn plain_int(d: [u8]) -> str {
+    let i: u64 = 0
+    while i + 1 < d.len() && d[i] == '0' { i += 1 }
+    owned(d[i..])
+}
+
+priv fn show(v: Value) -> str { to_json(v, false) }
+
+test "whole numbers" {
+    assert show(to_int("42")) == "42"
+    assert show(to_int("1,234 K")) == "1234"
+    assert show(to_int("007")) == "7"
+    assert show(to_int("-0")) == "0"
+    assert show(to_int("-12")) == "-12"
+    assert show(to_int("1.9")) == "1"
+    assert show(to_int("0t512")) == "512"
+    assert show(to_int("1-2")) == "null"
+    assert show(to_int("")) == "null"
+    assert show(to_int("1.5e+03")) == "1500"
+    assert show(to_int("123456789012345678901234567890")) == "123456789012345678901234567890"
+    assert show(to_int("1e30")) == "1000000000000000019884624838656"
+}
+
+test "floats" {
+    assert show(to_float("0.0")) == "0.0"
+    assert show(to_float("12")) == "12.0"
+    assert show(to_float("99.95%")) == "99.95"
+    assert show(to_float("0.00001")) == "1e-05"
+    assert show(to_float("-0.000025")) == "-2.5e-05"
+    assert show(to_float("0.0001")) == "0.0001"
+    assert show(to_float("1e16")) == "1e+16"
+    assert show(to_float(".5")) == "0.5"
+    assert show(to_float("x")) == "null"
+    assert show(to_float("1.2.3")) == "null"
+}
+
+test "sizes" {
+    assert show(size_to_int("42", false)) == "42"
+    assert show(size_to_int("13b", false)) == "13"
+    assert show(size_to_int("1.5G", false)) == "1500000000"
+    assert show(size_to_int("1.5G", true)) == "1610612736"
+    assert show(size_to_int("4Ki", false)) == "4096"
+    assert show(size_to_int("466Gi", false)) == "500363689984"
+    assert show(size_to_int("1 kilobytes", false)) == "1000"
+    assert show(size_to_int("9999Y", true)) == "12088049270326677117887053824"
+    assert show(size_to_int("-", false)) == "null"
+    assert show(size_to_int("-5", false)) == "null"
+}

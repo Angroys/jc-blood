@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+/// `git log` in its built-in formats, with `--stat`, `--shortstat`, `--numstat`, `-p` and notes.
+namespace jc
+
+priv struct Note { ref: Value, lines: Vec<u8> = [], started: bool = false }
+
+/// The commit that is being read.
+priv struct Commit {
+    r: Record = Record {}
+    message: Vec<u8> = []
+    has_message: bool = false
+    files: Vec<Value> = []
+    file_stats: Vec<Value> = []
+    numstat: bool = false
+    patch: Vec<u8> = []
+    notes: Vec<Note> = []
+}
+
+priv fn is_hash(d: [u8]) -> bool {
+    if d.len() != 40 && d.len() != 64 { return false }
+    for c in d { if !(is_digit(c) || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// `git log`
+fn parse_git_log(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let c = Commit {}
+    let dates = Dates {}
+    let w: Vec<Span> = []
+    for l in lines(d) {
+        let line = line_text(d, l)
+        let indented = line.len() > 0 && line[0] == ' '
+        if !indented && line.len() >= 40 {
+            split_into(line, 1, mut w)
+            if w.len() > 0 && is_hash(line[w[0].a..w[0].b]) {
+                if c.r.keys.len() > 0 { finish(std.mem.replace(mut c, Commit {}), false, raw, mut dates, mut out)? }
+                c.r.add("commit", text(line[w[0].a..w[0].b]))
+                c.r.add("message", if w.len() > 1 { text(line[w[1].a..]) } else { .Str("") })
+                continue
+            }
+        }
+        if starts(line, "commit ") {
+            if c.r.keys.len() > 0 { finish(std.mem.replace(mut c, Commit {}), true, raw, mut dates, mut out)? }
+            c.r.set("commit", text(after_word(line)?))
+            continue
+        }
+        if !indented && line.len() > 5 {
+            if starts(line, "Merge: ") { c.r.set("merge", text(after_word(line)?)); continue }
+            if starts(line, "Author: ") { set_person(mut c.r, "author", line[7..]); continue }
+            if starts(line, "Date: ") || starts(line, "AuthorDate: ") { c.r.set("date", text(after_word(line)?)); continue }
+            if starts(line, "CommitDate: ") { c.r.set("commit_by_date", text(after_word(line)?)); continue }
+            if starts(line, "Commit: ") { set_person(mut c.r, "commit_by", line[7..]); continue }
+        }
+        if c.patch.len() > 0 || starts(line, "diff --git ") || starts(line, "diff --cc ") || starts(line, "diff --combined ") {
+            if line.len() > 0 {
+                if c.patch.len() > 0 { c.patch.push('\n') }
+                c.patch.push_bytes(line)
+            }
+            continue
+        }
+        if c.r.keys.len() > 0 { if note_header(line) is .Some(ref) { c.notes.push(Note { ref: ref.clone() }); continue } }
+        if starts(line, "    ") {
+            let n = c.notes.len()
+            if n > 0 {
+                if c.notes[n - 1].started { c.notes[n - 1].lines.push('\n') }
+                c.notes[n - 1].started = true
+                c.notes[n - 1].lines.push_bytes(line[4..])
+            } else {
+                if c.has_message { c.message.push('\n') }
+                c.has_message = true
+                c.message.push_bytes(line[4..])
+            }
+            continue
+        }
+        if numstat(line) is .Some(r) {
+            c.files.push(.Str(r.text_of("name") ?? ""))
+            c.file_stats.push(.Obj(r.clone()))
+            if c.r.find("stats").is_none() { c.r.add("stats", .Obj(Record {})) }
+            c.numstat = true
+            continue
+        }
+        if !indented { continue }
+        if summary(line) is .Some(r) { c.r.set("stats", .Obj(r.clone())); continue }
+        if !c.numstat { stat_line(mut c, line) }
+    }
+    finish(move c, true, raw, mut dates, mut out)?
+}
+
+/// Everything after the first word of the line.
+priv fn after_word(line: [u8]) -> [u8] fails { Bad } {
+    let w: Vec<Span> = []
+    split_into(line, 1, mut w)
+    if w.len() < 2 { fail Bad {} }
+    line[w[1].a..]
+}
+
+/// `name <email>`
+priv fn set_person(mut r: Record, key: str, raw: [u8]) {
+    let a: u64 = 0
+    let b = raw.len()
+    while a < b && (raw[a] == ' ' || raw[a] == '\t' || raw[a] == '\r') { a += 1 }
+    while b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t' || raw[b - 1] == '\r') { b -= 1 }
+    let d = raw[a..b]
+    let name = d
+    let email = d[..0]
+    if find(d, "<") is .Some(open) {
+        if find_from(d, ">", open + 1) is .Some(close) {
+            name = d[..open]
+            email = d[open + 1..close]
+        }
+    }
+    let end = name.len()
+    while end > 0 && (name[end - 1] == ' ' || name[end - 1] == '\t') { end -= 1 }
+    r.set(key, if end == 0 { .Null } else { text(name[..end]) })
+    r.set("${key}_email", if email.len() == 0 { .Null } else { text(email) })
+}
+
+/// `Notes:` or `Notes (ref):`
+priv fn note_header(d: [u8]) -> Option<Value> {
+    if !starts(d, "Notes") { return .None }
+    if same(d, "Notes:") { return .Some(.Null) }
+    if d.len() > 9 && starts(d, "Notes (") && ends(d, "):") { return .Some(text(d[7..d.len() - 2])) }
+    .None
+}
+
+/// `added<tab>removed<tab>name`
+priv fn numstat(d: [u8]) -> Option<Record> {
+    let a = count_or_dash(d, 0)?
+    let b = count_or_dash(d, a + 1)?
+    if b + 1 >= d.len() { return .None }
+    let r = Record {}
+    r.add("name", .Str(git_path(d[b + 1..])))
+    r.add("insertions", text(d[..a]))
+    r.add("deletions", text(d[a + 1..b]))
+    .Some(r)
+}
+
+/// End of a number or dash that is followed by a tab.
+priv fn count_or_dash(d: [u8], at: u64) -> Option<u64> {
+    if at >= d.len() { return .None }
+    let end = if d[at] == '-' { at + 1 } else { digits_end(d, at) }
+    if end > at && end < d.len() && d[end] == '\t' { .Some(end) } else { .None }
+}
+
+/// ` 2 files changed, 3 insertions(+), 1 deletion(-)`
+priv fn summary(line: [u8]) -> Option<Record> {
+    let d = trim(line)
+    let end = digits_end(d, 0)
+    if end == 0 { return .None }
+    let rest = d[end..]
+    let at: u64 = if starts(rest, " file changed") { 13 } else if starts(rest, " files changed") { 14 } else { return .None }
+    let r = Record {}
+    r.add("files_changed", text(d[..end]))
+    for (key, one, many) in [("insertions", " insertion(+)", " insertions(+)"), ("deletions", " deletion(-)", " deletions(-)")] {
+        let found = false
+        if starts(rest[at..], ", ") {
+            let stop = digits_end(rest, at + 2)
+            let label = rest[stop..]
+            let n: u64 = if starts(label, one) { one.len() } else if starts(label, many) { many.len() } else { 0 }
+            if stop > at + 2 && n > 0 {
+                r.add(key, text(rest[at + 2..stop]))
+                at = stop + n
+                found = true
+            }
+        }
+        if !found { r.add(key, .Str("0")) }
+    }
+    if at == rest.len() { .Some(r) } else { .None }
+}
+
+/// ` name | 12 ++--`
+priv fn stat_line(mut c: Commit, line: [u8]) {
+    let name = line
+    let after: Option<u64> = .None
+    if rfind(line, " | ") is .Some(i) { name = line[..i]; after = .Some(i + 3) }
+    else if find(line, "|") is .Some(i) { name = line[..i]; after = .Some(i + 1) }
+    let path = git_path(rstrip_byte(if name.len() > 0 { name[1..] } else { name }, ' '))
+    let r = Record {}
+    r.add("name", .Str(path.clone()))
+    let changed: Value = .Null
+    if after is .Some(at) {
+        // A name with several bars and no ` | ` is cut at the second one, as jc does.
+        let rest = line[at..]
+        if rfind(line, " | ").is_none() { if find(rest, "|") is .Some(k) { rest = rest[..k] } }
+        let v = trim(rest)
+        let n: u64 = 0
+        while n < v.len() && v[n] != ' ' { n += 1 }
+        changed = text(trim(v[..n]))
+    }
+    r.add("lines_changed", move changed)
+    c.files.push(.Str(path))
+    c.file_stats.push(.Obj(move r))
+}
+
+/// Completes a commit and writes it.
+priv fn finish(move c: Commit, with_message: bool, raw: bool, mut dates: Dates, mut out: Sink) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let r = std.mem.replace(mut c.r, Record {})
+    if r.keys.len() == 0 { return }
+    if with_message && c.has_message { r.set("message", text(c.message)) }
+    if c.files.len() > 0 || r.find("stats").is_some() {
+        let .Some(i) = r.find("stats") else { fail Bad {} }
+        let stats = std.mem.replace(mut r.vals[i], .Null)
+        let s = match move stats {
+            .Obj(o) => o
+            _ => Record {}
+        }
+        if c.files.len() > 0 {
+            s.set("files", .List(std.mem.replace(mut c.files, [])))
+            s.set("file_stats", .List(std.mem.replace(mut c.file_stats, [])))
+        }
+        if !raw { stats_to_numbers(mut s) }
+        r.vals[i] = .Obj(move s)
+    }
+    if c.patch.len() > 0 { r.set("patch", text(c.patch)) }
+    if c.notes.len() > 0 {
+        let items: Vec<Value> = []
+        for n in c.notes {
+            let o = Record {}
+            o.add("ref", n.ref.clone())
+            o.add("text", text(n.lines))
+            items.push(.Obj(move o))
+        }
+        r.set("notes", .List(items))
+    }
+    if !raw && r.find("date").is_some() { r.set_epoch("epoch", dates.read(r.text_of("date") ?? "")) }
+    out.record(move r)?
+}
+
+priv fn stats_to_numbers(mut s: Record) {
+    for k in ["files_changed", "insertions", "deletions"] { s.make_int(k) }
+    let .Some(i) = s.find("file_stats") else { return }
+    let list = std.mem.replace(mut s.vals[i], .Null)
+    let items = match move list {
+        .List(v) => v
+        _ => []
+    }
+    for v in mut items {
+        let one = match move std.mem.replace(mut v, .Null) {
+            .Obj(o) => o
+            _ => Record {}
+        }
+        for k in ["insertions", "deletions", "lines_changed"] { one.make_int(k) }
+        v = .Obj(move one)
+    }
+    s.vals[i] = .List(move items)
+}
+
+/// Index of the quote that closes the one at `start`.
+priv fn quote_end(d: [u8], start: u64) -> Option<u64> {
+    let i = start + 1
+    while i < d.len() {
+        if d[i] == '\\' { i += 2; continue }
+        if d[i] == '"' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn unquote(d: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '\\' || i + 1 >= d.len() { out.push(d[i]); i += 1; continue }
+        let c = d[i + 1]
+        if c >= '0' && c <= '3' && i + 3 < d.len() && d[i + 2] >= '0' && d[i + 2] <= '7' && d[i + 3] >= '0' && d[i + 3] <= '7' {
+            out.push((c - '0') * 64 + (d[i + 2] - '0') * 8 + (d[i + 3] - '0'))
+            i += 4
+            continue
+        }
+        let plain: u8 = match c {
+            'a' => 7
+            'b' => 8
+            'f' => 12
+            'n' => 10
+            'r' => 13
+            't' => 9
+            'v' => 11
+            '\\' => '\\'
+            '"' => '"'
+            _ => 0
+        }
+        if plain == 0 { out.push('\\'); out.push(c) } else { out.push(plain) }
+        i += 2
+    }
+    owned(as_utf8(move out))
+}
+
+/// A path as git prints it. Paths with unusual characters are quoted and escaped, on each side of
+/// a rename.
+priv fn git_path(d: [u8]) -> str {
+    if starts(d, "\"") {
+        let .Some(end) = quote_end(d, 0) else { return owned(d) }
+        if end == d.len() - 1 { return unquote(d[1..end]) }
+        if starts(d[end + 1..], " => ") {
+            let rest = d[end + 5..]
+            let to = owned(rest)
+            if starts(rest, "\"") && quote_end(rest, 0) == .Some(rest.len() - 1) { to = unquote(rest[1..rest.len() - 1]) }
+            return "${unquote(d[1..end])} => $to"
+        }
+        return owned(d)
+    }
+    if ends(d, "\"") {
+        if find(d, " => \"") is .Some(i) {
+            if !has(d[..i], "\"") && quote_end(d, i + 4) == .Some(d.len() - 1) {
+                return "${owned(d[..i + 4])}${unquote(d[i + 5..d.len() - 1])}"
+            }
+        }
+    }
+    owned(d)
+}
+
+test "git paths" {
+    assert git_path("a b") == "a b"
+    assert git_path("\"d\\303\\251 \\\"x\\\"\"") == "d\u{e9} \"x\""
+    assert git_path("a => \"b\\tc\"") == "a => b\tc"
+    assert git_path("\"\\377\"") == "\\xff"
+}

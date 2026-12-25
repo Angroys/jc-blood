@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+/// `mount` and `env`.
+namespace jc
+
+/// `mount`
+fn parse_mount(d: [u8], mut out: Sink) needs { std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let linux: Option<bool> = .None
+    for l in lines(d) {
+        let line = line_text(d, l)
+        if line.len() == 0 { continue }
+        if linux.is_none() { linux = .Some(has(line, " type ")) }
+        out.record(mount_entry(line, linux ?? false)?)?
+    }
+}
+
+priv fn mount_entry(line: [u8], linux: bool) -> Record fails { Bad } {
+    let refused = Bad { why: "ParseError: Unrecognized mount line" }
+    let e = trim_end(line)
+    let labelled = ends(e, "]")
+    // `mount -l` adds a label after the options.
+    if labelled { if rfind(e, ") [") is .Some(i) { e = e[..i + 1] } }
+    let end = rfind(e, ")") ?? 0
+    if end == 0 { fail refused }
+    let r = Record {}
+    // The options come last, so everything is found from the end.
+    let i = end
+    while i > 0 {
+        i -= 1
+        if linux {
+            let kind = after_spaced(e[..end], i, "type")
+            if kind == 0 { continue }
+            let k = kind
+            while k < end && space_at(e, k) == 0 { k += 1 }
+            let open = k
+            while open < end && space_at(e, open) > 0 { open += space_at(e, open) }
+            if k == kind || open == k || open >= end || e[open] != '(' { continue }
+            mount_head(mut r, e[..i])?
+            r.add("type", text(e[kind..k]))
+            let options = e[open + 1..end]
+            if labelled { if find(options, ") [") is .Some(cut) { options = options[..cut] } }
+            r.add("options", split_options(options))
+            return r
+        }
+        let open = i + space_at(e, i)
+        if open > i && open < end && e[open] == '(' {
+            mount_head(mut r, e[..i])?
+            let options = e[open + 1..end]
+            let items: Vec<Value> = []
+            for p in split_on(options, ", ") { items.push(text(options[p.a..p.b])) }
+            r.add("options", .List(items))
+            return r
+        }
+    }
+    fail refused
+}
+
+/// If `word` stands between two spaces, the first of them at `at`, the offset after the second.
+/// Otherwise 0.
+priv fn after_spaced(d: [u8], at: u64, word: [u8]) -> u64 {
+    let from = at + space_at(d, at)
+    if from == at || !starts(d[from..], word) { return 0 }
+    let to = from + word.len()
+    if to >= d.len() || space_at(d, to) == 0 { return 0 }
+    to + space_at(d, to)
+}
+
+/// `DEVICE on FOLDER`, split at the last ` on `.
+priv fn mount_head(mut r: Record, d: [u8]) fails { Bad } {
+    let i = d.len()
+    while i > 0 {
+        i -= 1
+        let folder = after_spaced(d, i, "on")
+        if folder == 0 { continue }
+        r.add("filesystem", text(d[..i]))
+        r.add("mount_point", text(d[folder..]))
+        return
+    }
+    fail Bad { why: "ParseError: Unrecognized mount line" }
+}
+
+/// Splits at commas that are not quoted or escaped.
+priv fn split_options(d: [u8]) -> Value {
+    let items: Vec<Value> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 1 < d.len() { i += 1 + char_len(d[i + 1]); continue }
+        if d[i] == '"' { if find_from(d, "\"", i + 1) is .Some(end) { i = end + 1; continue } }
+        if d[i] == ',' {
+            items.push(text(d[from..i]))
+            from = i + 1
+        }
+        i += 1
+    }
+    items.push(text(d[from..]))
+    .List(items)
+}
+
+/// `env` and `printenv`. The last value of a name counts, in the place of the first.
+fn parse_env(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ls = lines(d)
+    let seen: Map<str, u64> = Map.new()
+    // Name, first line and the line after the last for every variable.
+    let names: Vec<str> = []
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    let current: Option<u64> = .None
+    for i in 0..ls.len() {
+        let end = variable_name(line_text(d, ls[i]))
+        if end == 0 { continue }
+        if current is .Some(c) { to[c] = i }
+        let name = owned(line_text(d, ls[i])[..end])
+        let at = seen.lookup(name) ?? names.len()
+        if at == names.len() {
+            seen.insert(name.clone(), at)
+            names.push(name)
+            from.push(i)
+            to.push(i)
+        } else { from[at] = i }
+        current = .Some(at)
+    }
+    if current is .Some(c) { to[c] = ls.len() }
+    let all = Record {}
+    for k in 0..names.len() {
+        let v: Vec<u8> = []
+        for i in from[k]..to[k] {
+            let line = line_text(d, ls[i])
+            if i == from[k] { v.push_bytes(line[names[k].len() + 1..]) } else { v.push('\n'); v.push_bytes(line) }
+        }
+        if raw { all.add(names[k], text(v)); continue }
+        let r = Record {}
+        r.add("name", .Str(names[k].clone()))
+        r.add("value", text(v))
+        out.record(move r)?
+    }
+    if raw { out.whole(.Obj(move all))? }
+}
+
+/// Length of the name if the line starts with `NAME=`, otherwise 0.
+priv fn variable_name(d: [u8]) -> u64 {
+    for i in 0..d.len() {
+        if d[i] == '=' { return i }
+        if d[i] == ' ' || (d[i] >= 9 && d[i] <= 13) { return 0 }
+    }
+    0
+}

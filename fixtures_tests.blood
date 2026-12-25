@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+// tests/fixtures holds command output and the JSON that jc makes of it. The name of a file starts
+// with the name of its parser. Apart from the folder `own`, all of it comes from jc.
+
+namespace jc
+
+/// JSON text with sorted keys, so that documents can be compared.
+priv fn sorted(v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(sorted(items[i])) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${std.json.encode(keys[i])}:${sorted(values[i])}") }
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => std.json.encode(v)
+    }
+}
+
+priv fn parser_of(file: str) -> Option<Parser> {
+    if file.starts_with("git-log") { return .Some(.GitLog) }
+    let d = std.bytes.of_str(file)
+    let n: u64 = 0
+    while n < d.len() && is_alpha(d[n]) { n += 1 }
+    parser_for([owned(d[..n])])
+}
+
+priv fn output(p: Parser, input: Vec<u8>, raw: bool, pretty: bool) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let out = Sink.new(.Hold, pretty, true)
+    parse(p, input, raw, mut out)?
+    owned(out.buf)
+}
+
+test "jc's fixtures" {
+    // jc made these files in this time zone.
+    let zone = std.sys.EnvMap.from([("TZ", "America/Los_Angeles")])?
+    provide { std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Fixed(move zone) } {
+        let count: u64 = 0
+        for folder in ["generic", "osx-10.11.6", "osx-10.14.6", "freebsd12", "own"] {
+            for e in std.sys.Fs.list("tests/fixtures/$folder")? {
+                if !e.name.ends_with(".out") { continue }
+                let path = "tests/fixtures/$folder/${e.name}"
+                let .Some(p) = parser_of(e.name) else { assert e.name == "a known parser"; continue }
+                let input = as_utf8(std.sys.Fs.read(path)?)
+                let got = output(p, input, false, false)?
+                let expected = std.sys.Fs.read_text(path.replace(".out", ".json"))?
+                std.test.assert_eq(path, sorted(std.json.Value.parse(got)?), sorted(std.json.Value.parse(expected)?))
+                // Indented and raw output are valid too, and indenting changes nothing else.
+                std.test.assert_eq(path, sorted(std.json.Value.parse(output(p, input, false, true)?)?), sorted(std.json.Value.parse(got)?))
+                let _ = std.json.Value.parse(output(p, input, true, false)?)?
+                count += 1
+            }
+        }
+        assert count == 158
+    }
+}
+
+priv fn refused(p: Parser, input: str) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let done: Option<str> = try output(p, bytes_of(input), false, false)
+    done.is_none()
+}
+
+test "input that is not from the command" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
+        assert refused(.Mount, "not a mount line\n")
+        assert refused(.Dig, ";; Query time: 1 msec\nnonsense\n")
+        // jc accepts anything as the output of `ping`.
+        assert output(.Ping, bytes_of("nonsense\n"), false, false)? == "{\"responses\":[]}\n"
+        assert output(.Ls, [], false, false)? == "[]\n"
+        assert output(.Ping, [], false, false)? == "{}\n"
+        assert output(.Env, bytes_of("A=1\nA=2\n"), true, false)? == "{\"A\":\"2\"}\n"
+        // Bytes that are not UTF-8 are shown as escapes.
+        assert output(.Ls, as_utf8([0x61, 0xff]), false, false)? == "[{\"filename\":\"a\\\\xff\"}]\n"
+    }
+}
+
+test "large output is checked before it is written" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
+        let input: Vec<u8> = []
+        for i in 0..20000 { input.push_bytes("/dev/disk$i on /Volumes/a folder $i (apfs, local, journaled)\n") }
+        let out = Sink.new(.Hold, false, true)
+        parse(.Mount, input, false, mut out)?
+        assert out.mode is .Check
+        assert out.buf.len() == 0
+        input.push_bytes("broken\n")
+        assert refused(.Mount, owned(input))
+    }
+}
+
+test "command line" {
+    let q = read_request(["-pr", "--git-log"])?
+    assert q.options.pretty && q.options.raw
+    assert q.parser is .Some(.GitLog)
+    assert q.command.len() == 0
+    let q = read_request(["-p", "df", "-h"])?
+    assert q.parser is .Some(.Df)
+    assert q.command.len() == 2 && q.command[1] == "-h"
+    assert read_request(["git", "log", "-p"])?.parser is .Some(.GitLog)
+    assert read_request(["ping6", "::1"])?.parser is .Some(.Ping)
+    assert (try read_request(["git", "status"])).is_err()
+    assert (try read_request(["--nope"])).is_err()
+    assert (try read_request(["-z"])).is_err()
+    assert (try read_request([])).is_err()
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(s)
+    v
+}
