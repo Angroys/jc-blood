@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: MIT
+/// Text helpers over UTF-8 bytes. Whitespace follows Python's `str.split()` and `str.strip()`.
+namespace jc
+
+/// The input does not look like the output of the command. `why` is empty when there is nothing
+/// more to say.
+pub struct Bad { pub why: str = "" }
+
+@derive(Copy)
+pub struct Span { pub a: u64, pub b: u64 }
+
+fn Span.len(s: Span) -> u64 { s.b - s.a }
+
+/// Bytes of the whitespace character at `at`, or 0 if there is none.
+@inline
+fn space_at(d: [u8], at: u64) -> u64 {
+    let c = d[at]
+    if c < 128 { return if c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { 1 } else { 0 } }
+    if c < 0xc2 || c > 0xe3 { return 0 }
+    let n = char_len(c)
+    if at + n > d.len() { return 0 }
+    if std.text.is_whitespace(std.text.Char(char_at(d, at))) { n } else { 0 }
+}
+
+@inline
+fn char_len(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 } }
+
+/// The character that starts at `at`. The input is always valid UTF-8.
+fn char_at(d: [u8], at: u64) -> u32 {
+    let c = d[at].to_u32()
+    if c < 0x80 { return c }
+    let c1 = d[at + 1].to_u32() & 63
+    if c < 0xe0 { return ((c & 31) << 6) | c1 }
+    let c2 = d[at + 2].to_u32() & 63
+    if c < 0xf0 { return ((c & 15) << 12) | (c1 << 6) | c2 }
+    ((c & 7) << 18) | (c1 << 12) | (c2 << 6) | (d[at + 3].to_u32() & 63)
+}
+
+/// Start of the character that ends just before `at`.
+fn char_before(d: [u8], at: u64) -> u64 {
+    let i = at - 1
+    while i > 0 && d[i] >= 0x80 && d[i] < 0xc0 { i -= 1 }
+    i
+}
+
+fn trim_start(d: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < d.len() {
+        let n = space_at(d, i)
+        if n == 0 { break }
+        i += n
+    }
+    d[i..]
+}
+
+fn trim_end(d: [u8]) -> [u8] {
+    let end = d.len()
+    while end > 0 {
+        let i = char_before(d, end)
+        if space_at(d, i) == 0 { break }
+        end = i
+    }
+    d[..end]
+}
+
+fn trim(d: [u8]) -> [u8] { trim_start(trim_end(d)) }
+
+/// Removes every leading and trailing `c`.
+fn strip_byte(d: [u8], c: u8) -> [u8] { rstrip_byte(lstrip_byte(d, c), c) }
+
+fn lstrip_byte(d: [u8], c: u8) -> [u8] {
+    let i: u64 = 0
+    while i < d.len() && d[i] == c { i += 1 }
+    d[i..]
+}
+
+fn rstrip_byte(d: [u8], c: u8) -> [u8] {
+    let end = d.len()
+    while end > 0 && d[end - 1] == c { end -= 1 }
+    d[..end]
+}
+
+fn has_text(d: [u8]) -> bool { trim_start(d).len() > 0 }
+
+/// Words of `d` into `out`, which is emptied first. After `max` splits the rest of the text is one
+/// last word that keeps its trailing whitespace, like `str.split(None, max)`.
+fn split_into(d: [u8], max: u64, mut out: Vec<Span>) {
+    out.clear()
+    let i: u64 = 0
+    let n = d.len()
+    while true {
+        while i < n {
+            let w = space_at(d, i)
+            if w == 0 { break }
+            i += w
+        }
+        if i == n { return }
+        if out.len() == max { out.push(Span { a: i, b: n }); return }
+        let from = i
+        while i < n && (d[i] > 32 && d[i] < 128 || space_at(d, i) == 0) { i += 1 }
+        out.push(Span { a: from, b: i })
+    }
+}
+
+const NO_LIMIT: u64 = 0xffff_ffff_ffff
+
+fn split(d: [u8]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    split_into(d, NO_LIMIT, mut out)
+    out
+}
+
+/// Text of word `i`, or `Bad` when the line has fewer words.
+fn word(d: [u8], words: Vec<Span>, i: u64) -> [u8] from { d } fails { Bad } {
+    if i >= words.len() { fail Bad {} }
+    d[words[i].a..words[i].b]
+}
+
+fn starts(d: [u8], p: [u8]) -> bool { d.len() >= p.len() && same(d[..p.len()], p) }
+
+fn ends(d: [u8], p: [u8]) -> bool { d.len() >= p.len() && same(d[d.len() - p.len()..], p) }
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn find_from(d: [u8], p: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + p.len() <= d.len() {
+        if d[i] == p[0] && same(d[i..i + p.len()], p) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn find(d: [u8], p: [u8]) -> Option<u64> { find_from(d, p, 0) }
+
+fn rfind(d: [u8], p: [u8]) -> Option<u64> {
+    if d.len() < p.len() { return .None }
+    let i = d.len() - p.len() + 1
+    while i > 0 {
+        i -= 1
+        if same(d[i..i + p.len()], p) { return .Some(i) }
+    }
+    .None
+}
+
+fn has(d: [u8], p: [u8]) -> bool { find(d, p).is_some() }
+
+/// Pieces of `d` between every `sep`, like `str.split(sep)`.
+fn split_on(d: [u8], sep: [u8]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let at: u64 = 0
+    while find_from(d, sep, at) is .Some(i) {
+        out.push(Span { a: at, b: i })
+        at = i + sep.len()
+    }
+    out.push(Span { a: at, b: d.len() })
+    out
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// End of the digits that start at `at`.
+fn digits_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && is_digit(d[i]) { i += 1 }
+    i
+}
+
+fn owned(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+fn lower(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    for c in d { out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}
+
+fn with_byte(d: [u8], old: u8, new: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    for c in d { out.push(if c == old { new } else { c }) }
+    out
+}
+
+fn replaced(d: [u8], old: [u8], new: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() + 8)
+    let at: u64 = 0
+    while find_from(d, old, at) is .Some(i) {
+        out.push_bytes(d[at..i])
+        out.push_bytes(new)
+        at = i + old.len()
+    }
+    out.push_bytes(d[at..])
+    out
+}
+
+/// Byte offset of character `n`, or `None` when the text has no more than `n` characters.
+fn char_offset(d: [u8], n: u64) -> Option<u64> {
+    let i: u64 = 0
+    let left = n
+    while i < d.len() {
+        if left == 0 { return .Some(i) }
+        i += char_len(d[i])
+        left -= 1
+    }
+    .None
+}
+
+/// Terminal cells of one character, counted as jc counts them.
+fn cells(c: u32) -> u64 {
+    if c < 0xa0 { return 1 }
+    if (c >= 0x3248 && c <= 0x324f) || (c >= 0x4dc0 && c <= 0x4dff) { return 2 }
+    std.text.char_width(std.text.Char(c))
+}
+
+/// The lines of `d`, ended by LF or CRLF. A final line end does not start another line.
+fn lines(d: [u8]) -> Vec<Line> {
+    let count: u64 = 1
+    for c in d { if c == '\n' { count += 1 } }
+    let out: Vec<Line> = Vec.with_capacity(count)
+    let from: u64 = 0
+    for i in 0..d.len() {
+        if d[i] != '\n' { continue }
+        let end = if i > from && d[i - 1] == '\r' { i - 1 } else { i }
+        out.push(Line { a: from.to_u32(), b: end.to_u32() })
+        from = i + 1
+    }
+    if from < d.len() { out.push(Line { a: from.to_u32(), b: d.len().to_u32() }) }
+    out
+}
+
+/// A line of the input. Input is limited to 4 GB, which keeps this small.
+@derive(Copy)
+pub struct Line { pub a: u32, pub b: u32 }
+
+@inline
+fn line_text(d: [u8], l: Line) -> [u8] from { d } { d[l.a.to_u64()..l.b.to_u64()] }
+
+/// Valid UTF-8, with every byte that is not part of a character shown as `\xNN`.
+fn as_utf8(move raw: Vec<u8>) -> Vec<u8> {
+    if std.bytes.is_valid_utf8(raw) { return raw }
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 64)
+    let hex = b"0123456789abcdef"
+    let i: u64 = 0
+    while i < raw.len() {
+        let n = char_len(raw[i])
+        if raw[i] < 0x80 { out.push(raw[i]); i += 1; continue }
+        if i + n <= raw.len() && std.bytes.is_valid_utf8(raw.view_of()[i..i + n]) {
+            out.push_bytes(raw.view_of()[i..i + n])
+            i += n
+            continue
+        }
+        out.push_bytes(b"\\x")
+        out.push(hex[(raw[i] >> 4).to_u64()])
+        out.push(hex[(raw[i] & 15).to_u64()])
+        i += 1
+    }
+    out
+}
+
+test "splits like Python" {
+    let d = b"  a  b \t c d  "
+    let w: Vec<Span> = []
+    split_into(d, 2, mut w)
+    assert w.len() == 3
+    assert owned(d[w[2].a..w[2].b]) == "c d  "
+    split_into(d, 0, mut w)
+    assert w.len() == 1
+    assert split("a\u{a0}b\u{2003}c").len() == 3
+    assert split(" \n ").len() == 0
+    assert split_on("a, b,c", ", ").len() == 2
+}
+
+test "lines end at LF and CRLF only" {
+    let d = b"a\r\nb\x0bc\r\n\nd\r"
+    let l = lines(d)
+    assert l.len() == 4
+    assert owned(line_text(d, l[0])) == "a"
+    assert line_text(d, l[2]).len() == 0
+    assert line_text(d, l[3]).len() == 2
+}
+
+test "bytes that are not UTF-8 are shown as escapes" {
+    let raw: Vec<u8> = b"a\xffb\xc3\xa9\xe2\x82"
+    assert owned(as_utf8(move raw)) == "a\\xffb\u{e9}\\xe2\\x82"
+}

@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MIT
+/// Turns the output of common commands into JSON.
+namespace jc
+
+const VERSION: str = "jc-blood 0.1.0"
+
+const HELP: str = """
+jc-blood converts the output of common commands to JSON.
+
+Usage:
+  COMMAND | jc-blood [OPTIONS] PARSER
+  jc-blood [OPTIONS] COMMAND
+
+Parsers:
+  --df         `df`
+  --dig        `dig`
+  --du         `du`
+  --env        `env` and `printenv`
+  --git-log    `git log`
+  --ifconfig   `ifconfig`
+  --ls         `ls`
+  --lsof       `lsof`
+  --mount      `mount`
+  --ping       `ping` and `ping6`
+  --ps         `ps`
+
+Options:
+  -p, --pretty        indent the output
+  -r, --raw           keep every value as text, before numbers and dates are converted
+  -q, --quiet         no warnings
+  -m, --monochrome    accepted; the output has no colors
+  -h, --help          show this help
+  -v, --version       show the version
+
+Examples:
+  df -h | jc-blood -p --df
+  jc-blood -p df -h
+"""
+
+@derive(Copy, Eq)
+pub enum Parser { Df, Dig, Du, Env, GitLog, Ifconfig, Ls, Lsof, Mount, Ping, Ps }
+
+priv struct Options {
+    pretty: bool = false
+    raw: bool = false
+    quiet: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+/// What the command line asks for. `command` is empty when the input comes from a pipe.
+priv struct Request {
+    options: Options = Options {}
+    parser: Option<Parser> = Option.None
+    command: Vec<str> = []
+}
+
+/// Why the command line cannot be used.
+priv struct Misuse { why: str }
+
+priv fn parser_named(name: str) -> Option<Parser> {
+    match name {
+        "df" => .Some(.Df)
+        "dig" => .Some(.Dig)
+        "du" => .Some(.Du)
+        "env" => .Some(.Env)
+        "git-log" => .Some(.GitLog)
+        "ifconfig" => .Some(.Ifconfig)
+        "ls" => .Some(.Ls)
+        "lsof" => .Some(.Lsof)
+        "mount" => .Some(.Mount)
+        "ping" => .Some(.Ping)
+        "ps" => .Some(.Ps)
+        _ => .None
+    }
+}
+
+priv fn parser_name(p: Parser) -> str {
+    match p {
+        .Df => "df"
+        .Dig => "dig"
+        .Du => "du"
+        .Env => "env"
+        .GitLog => "git-log"
+        .Ifconfig => "ifconfig"
+        .Ls => "ls"
+        .Lsof => "lsof"
+        .Mount => "mount"
+        .Ping => "ping"
+        .Ps => "ps"
+    }
+}
+
+/// The parser for the output of a command.
+priv fn parser_for(command: Vec<str>) -> Option<Parser> {
+    if command.len() > 1 && command[0] == "git" && command[1] == "log" { return .Some(.GitLog) }
+    match command[0] {
+        "vdir" => .Some(.Ls)
+        "printenv" => .Some(.Env)
+        "ping6" => .Some(.Ping)
+        "git-log" => .None
+        _ => parser_named(command[0])
+    }
+}
+
+priv fn set_option(mut o: Options, c: u8, shown: str) fails { Misuse } {
+    match c {
+        'p' => { o.pretty = true }
+        'r' => { o.raw = true }
+        'q' => { o.quiet = true }
+        'h' => { o.help = true }
+        'v' => { o.version = true }
+        'm' | 'u' => {}
+        _ => fail Misuse { why: "The $shown option is not supported. Use \"jc-blood -h\" for help." }
+    }
+}
+
+priv fn read_request(args: Vec<str>) -> Request fails { Misuse } {
+    let q = Request {}
+    let i: u64 = 0
+    // Options of ours come first. The first word that is not one starts the command.
+    while i < args.len() {
+        let a = args[i].clone()
+        if !a.starts_with("-") {
+            if q.parser.is_some() { fail Misuse { why: "\"$a\" is not an option. Use \"jc-blood -h\" for help." } }
+            while i < args.len() { q.command.push(args[i].clone()); i += 1 }
+            q.parser = parser_for(q.command)
+            if q.parser.is_none() && !q.options.help && !q.options.version {
+                fail Misuse { why: "\"${std.text.join(q.command, " ")}\" cannot be used with Magic syntax. Use \"jc-blood -h\" for help." }
+            }
+            return q
+        }
+        i += 1
+        if a.starts_with("--") {
+            let c: u8 = match a {
+                "--pretty" => 'p'
+                "--raw" => 'r'
+                "--quiet" => 'q'
+                "--monochrome" => 'm'
+                "--unbuffer" => 'u'
+                "--help" => 'h'
+                "--version" => 'v'
+                _ => 0
+            }
+            if c != 0 { set_option(mut q.options, c, a)?; continue }
+            let found = parser_named(owned(with_byte(a[2..], '_', '-')))
+            if found.is_none() { fail Misuse { why: "Unrecognized option(s): $a. Use \"jc-blood -h\" for help." } }
+            // jc uses the first parser that is named.
+            if q.parser.is_none() { q.parser = found }
+            continue
+        }
+        for k in 1..a.len() { set_option(mut q.options, a.byte(k), "-${owned(std.bytes.of_str(a).view_of()[k..k + 1])}")? }
+    }
+    if q.parser.is_none() && !q.options.help && !q.options.version { fail Misuse { why: "Missing or incorrect arguments. Use \"jc-blood -h\" for help." } }
+    q
+}
+
+/// Runs one parser over the whole input.
+fn parse(p: Parser, d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let whole = p is .Ping || (p is .Env && raw)
+    if !has_text(d) {
+        if whole { out.whole(.Obj(Record {}))? } else { out.end_list() }
+        return
+    }
+    match p {
+        .Df => parse_df(d, raw, mut out)?
+        .Dig => parse_dig(d, raw, mut out)?
+        .Du => parse_du(d, raw, mut out)?
+        .Env => parse_env(d, raw, mut out)?
+        .GitLog => parse_git_log(d, raw, mut out)?
+        .Ifconfig => parse_ifconfig(d, raw, mut out)?
+        .Ls => parse_ls(d, raw, mut out)?
+        .Lsof => parse_lsof(d, raw, mut out)?
+        .Mount => parse_mount(d, mut out)?
+        .Ping => parse_ping(d, raw, mut out)?
+        .Ps => parse_ps(d, raw, mut out)?
+    }
+    if !whole { out.end_list() }
+}
+
+/// Parses and writes. Nothing is written when the input turns out to be bad, so output too large
+/// to hold back is made twice: once to check the input and once to write.
+fn convert(p: Parser, d: [u8], o: Options) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError } {
+    // These accept any input.
+    let safe = p is .Df | .Du | .Env | .Lsof | .Ps
+    let out = Sink.new(if safe { .Stream } else { .Hold }, o.pretty, o.quiet)
+    parse(p, d, o.raw, mut out)?
+    if out.mode is .Check {
+        out = Sink.new(.Stream, o.pretty, true)
+        parse(p, d, o.raw, mut out)?
+    }
+    out.flush()?
+}
+
+priv fn complain(why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("jc-blood:  Error - $why") }
+
+/// Everything on standard input.
+priv fn read_input() -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0 {}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+const LIMIT: u64 = 0xffff_ffff
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let q = try { read_request(std.os.args())? } catch {
+            Misuse { why } => { complain(why); return 100 }
+        }
+        if q.options.help || q.options.version {
+            try { std.sys.Stdio.write_out(if q.options.help { HELP } else { "$VERSION\n" })? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let .Some(p) = q.parser else { return 100 }
+        let input: Vec<u8> = []
+        // The exit status of the command is added to ours.
+        let status: u64 = 0
+        if q.command.len() > 0 {
+            let shown = std.text.join(q.command, " ")
+            let cmd = std.sys.command(q.command[0])
+            for i in 1..q.command.len() { std.sys.arg(mut cmd, q.command[i]) }
+            let ran = try { std.sys.run_bytes(cmd, LIMIT)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    complain("\"$shown\" command could not be run: $kind.")
+                    return 100
+                }
+            }
+            if ran.stderr.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(ran.stderr) }
+            if ran.truncated { complain("\"$shown\" printed too much."); return 100 }
+            status = match ran.status {
+                .Code(c) => c.to_u64()
+                .Signal(n) => 256 - n.to_u64()
+                .Unknown => 1
+            }
+            input = std.mem.replace(mut ran.stdout, [])
+        } else {
+            if std.sys.Stdio.is_tty(0) { complain("Missing piped data. Use \"jc-blood -h\" for help."); return 100 }
+            input = try { read_input()? } catch {
+                std.sys.IoError { kind, .. } => { complain("The input could not be read: $kind."); return 100 }
+            }
+        }
+        if input.len() >= LIMIT { complain("The input is larger than 4 GB."); return 100 }
+        let d = as_utf8(move input)
+        let failed = std.num.min(status + 100, 255).to_u8()
+        try { convert(p, d, q.options)? } catch {
+            Bad { why } => {
+                if why.len() > 0 { complain("Parser issue with ${parser_name(p)}:\n             $why") }
+                else { complain("${parser_name(p)} parser could not parse the input data.") }
+                std.sys.Stdio.eprintln("             If this is the correct parser, try setting the locale to C (LC_ALL=C).")
+                return failed
+            }
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .BrokenPipe) { complain("The output could not be written: $kind.") }
+                return if kind is .BrokenPipe { 0 } else { failed }
+            }
+        }
+        std.num.min(status, 255).to_u8()
+    }
+}

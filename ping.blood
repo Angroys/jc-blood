@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: MIT
+/// `ping` and `ping6` of macOS, the BSDs and Linux.
+namespace jc
+
+/// The replies, kept as JSON text because the summary that comes before them is read last.
+priv struct Replies {
+    b: std.bytes.Bytes
+    count: u64 = 0
+    pretty: bool
+    raw: bool
+}
+
+priv fn Replies.add(mut p: Replies, move r: Record) {
+    if !p.raw {
+        for k in ["bytes", "icmp_seq", "ttl"] { r.make_int(k) }
+        r.make_float("timestamp")
+        r.make_float("time_ms")
+    }
+    p.b.push_byte(if p.count == 0 { '[' } else { ',' })
+    p.count += 1
+    if p.pretty { p.b.push_str("\n    ") }
+    write_value(mut p.b, .Obj(move r), p.pretty, 2)
+}
+
+priv fn Replies.finish(mut p: Replies) -> Value {
+    if p.count == 0 { return .List([]) }
+    if p.pretty { p.b.push_str("\n  ") }
+    p.b.push_byte(']')
+    .Num(owned(p.b))
+}
+
+const ERRORS: [str; 34] = [
+    "Destination Net Unreachable", "Destination Host Unreachable", "Destination Protocol Unreachable",
+    "Destination Port Unreachable", "Frag needed and DF set", "frag needed and DF set", "Source Route Failed",
+    "Destination Net Unknown", "Destination Host Unknown", "Source Host Isolated", "Destination Net Prohibited",
+    "Destination Host Prohibited", "Destination Net Unreachable for Type of Service",
+    "Destination Host Unreachable for Type of Service", "Packet filtered", "Communication prohibited by filter",
+    "Precedence Violation", "Precedence Cutoff", "Dest Unreachable, Bad Code", "Source Quench", "Redirect Network",
+    "Redirect Host", "Redirect Type of Service and Network", "Redirect Type of Service and Host",
+    "Redirect, Bad Code", "Time to live exceeded", "Frag reassembly time exceeded", "Time exceeded, Bad Code",
+    "Parameter problem", "No Route to Destination", "Destination Administratively Unreachable",
+    "Destination Unreachable Beyond Scope", "Destination Unreachable, Bad Code", "Packet too big"
+]
+
+/// The longest known message in the line, as a name: `Redirect, Bad Code` is `redirect_bad_code`.
+priv fn error_type(line: [u8]) -> Option<str> {
+    let best = ""
+    for e in ERRORS { if e.len() > best.len() && has(line, e) { best = e.clone() } }
+    if best.len() == 0 { return .None }
+    .Some(owned(with_byte(lower(replaced(best, ",", "")), ' ', '_')))
+}
+
+/// Messages of Linux `ping` for IPv6. The last kind that is found counts.
+priv fn error_type_v6(line: [u8]) -> Option<str> {
+    let found: Option<str> = .None
+    if has(line, "Destination unreachable") {
+        let s: str = "destination_unreachable"
+        for (code, name) in [
+            ("No route", "_no_route"), ("Administratively prohibited", "_administratively_prohibited"),
+            ("Beyond scope of source address", "_beyond_scope_of_source_address"),
+            ("Address unreachable", "_address_unreachable"), ("Port unreachable", "_port_unreachable")
+        ] { if has(line, code) { s.push(name) } }
+        found = .Some(s)
+    }
+    if has(line, "Packet too big") { found = .Some("packet_too_big") }
+    if has(line, "Time exceeded:") {
+        let s: str = "time_exceeded"
+        if has(line, "Hop limit") { s.push("_hop_limit") }
+        if has(line, "Defragmentation failure") { s.push("_fragment_reassembly_time_exceeded") }
+        found = .Some(s)
+    }
+    if has(line, "Parameter problem:") { found = .Some("parameter_problem") }
+    found
+}
+
+priv fn pattern(source: str) -> Pattern fails { Bad } { Pattern.new(source, [], "")? }
+
+const LINUX_HEADER: str = r"^PING [^ ()]* ?\((?:[^ ()]+ \(([^ ()]+)\)|([^ ()]+))\) (?:, flow 0x[0-9a-fA-F]+, )?(?:from [^ ]+ [^ ]*: )?(\d+)(?:\(\d+\))? (?:bytes of data\.|data bytes)$"
+
+/// `ping`
+fn parse_ping(d: [u8], raw: bool, mut out: Sink) needs { std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let ls = lines(d)
+    // Linux names the total time in one of the last two lines.
+    let timed = false
+    let seen: u64 = 0
+    let i = ls.len()
+    while i > 0 && seen < 2 {
+        i -= 1
+        let line = line_text(d, ls[i])
+        if !has_text(line) { continue }
+        seen += 1
+        if has(line, " time ") { timed = true }
+    }
+    let linux = timed
+    for l in ls {
+        let line = line_text(d, l)
+        if !starts(line, "PING ") { continue }
+        let h = trim(line)
+        let header = pattern(LINUX_HEADER)?
+        if ends(h, " bytes of data.") || header.groups(h).is_some() { linux = true }
+        break
+    }
+    let replies = Replies { b: std.bytes.Bytes.new(), pretty: out.pretty, raw }
+    let r = if linux { linux_ping(d, ls, mut replies)? } else { bsd_ping(d, ls, mut replies)? }
+    if !raw {
+        for k in ["data_bytes", "packets_transmitted", "packets_received", "duplicates", "corrupted", "errors"] { r.make_int(k) }
+        for k in ["packet_loss_percent", "round_trip_ms_min", "round_trip_ms_avg", "round_trip_ms_max", "round_trip_ms_stddev", "time_ms"] { r.make_float(k) }
+    }
+    r.add("responses", replies.finish())
+    out.whole(.Obj(move r))?
+}
+
+/// The text after `PATTERN: ` on the first line.
+priv fn fill_pattern(first: [u8]) -> Value {
+    if !starts(first, "PATTERN: ") { return .Null }
+    let p = split_on(first, ": ")
+    text(first[p[1].a..p[1].b])
+}
+
+/// Word `i` of the line, or `Bad`.
+priv fn word_of(line: [u8], i: u64) -> [u8] fails { Bad } { word(line, split(line), i)? }
+
+priv fn plain_parens(line: [u8]) -> Vec<u8> { with_byte(with_byte(line, '(', ' '), ')', ' ') }
+
+priv struct Linux {
+    header: Pattern
+    reply: Pattern
+    problem: Pattern
+    footer: Vec<Pattern>
+    times: Pattern
+}
+
+priv fn linux_ping(d: [u8], ls: Vec<Line>, mut replies: Replies) -> Record fails { Bad } {
+    let p = Linux {
+        header: pattern(LINUX_HEADER)?
+        reply: pattern(r"^(?:\[([^\] ]+)\] )?(\d+) bytes from (?:.* \(([^ ()]+)\)|([^ ()]+)): (?:icmp_seq|icmp_req|seq)=(\d+)(?: (?:ttl|hlim)=(\d+))?(?: time=([0-9.]+) ms)?((?:\D.*)?)$")?
+        problem: pattern(r"^(?:\[([^\] ]+)\] )?From (?:.* \(([^ ()]+)\)|([^ ()]+)) icmp_seq=(\d+)((?:\D.*)?)$")?
+        footer: [
+            Pattern.new(r"(?<!\d)(\d+) packets transmitted", ["packets_transmitted"], "transmitted")?
+            Pattern.new(r"(?<!\d)(\d+) received,", ["packets_received"], "received")?
+            Pattern.new(r"[+](\d+) duplicates", ["duplicates"], "duplicates")?
+            Pattern.new(r"[+](\d+) corrupted", ["corrupted"], "corrupted")?
+            Pattern.new(r"[+](\d+) errors", ["errors"], "errors")?
+            Pattern.new(r"(?<![\d.])(-?[\d.]+(?:e[-+]?\d+)?)% packet loss", ["packet_loss_percent"], "packet loss")?
+            Pattern.new(r"time (\d+)ms", ["time_ms"], "time")?
+        ]
+        times: pattern(r"rtt min/avg/max/mdev += +([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms")?
+    }
+    let r = Record {}
+    let fill = fill_pattern(line_text(d, ls[0]))
+    let start: u64 = if fill is .Null { 0 } else { 1 }
+    while start < ls.len() && !starts(line_text(d, ls[start]), "PING ") { start += 1 }
+    if start == ls.len() { fail Bad {} }
+    let first = line_text(d, ls[start])
+    let ipv4 = has(first, "bytes of data")
+    if ipv4 && first.len() < 6 { fail Bad {} }
+    let named = if ipv4 { !is_digit(first[5]) } else { has(first, " (") }
+    let footer = false
+    for i in start..ls.len() {
+        let line = line_text(d, ls[i])
+        if line.len() == 0 { continue }
+        if starts(line, "PING ") {
+            // The host name can be missing.
+            let h: Vec<u8> = []
+            if i == start && ipv4 && named { h.push_bytes("PING nohost"); h.push_bytes(line[5..]) } else { h.push_bytes(line) }
+            if p.header.groups(h) is .Some(g) {
+                r.set("destination_ip", either(h, g, 1, 2))
+                r.set("data_bytes", text_or_null(group(h, g, 3)))
+            } else {
+                let from = has(h, " from ")
+                let ip: u64 = if !ipv4 && named { 3 } else { 2 }
+                let size: u64 = if ipv4 { if from { 6 } else { 3 } } else if from { if named { 7 } else { 6 } } else if named { 4 } else { 3 }
+                let w = plain_parens(h)
+                r.set("destination_ip", text(word_of(w, ip)?))
+                r.set("data_bytes", text(word_of(w, size)?))
+            }
+            r.set("pattern", fill.clone())
+            continue
+        }
+        if starts(line, "---") {
+            footer = true
+            if line.len() < 5 { fail Bad {} }
+            if line[4] != ' ' { r.set("destination", text(word_of(line, 1)?)) }
+            continue
+        }
+        if footer {
+            if r.find("duplicates").is_none() { r.set("duplicates", .Str("0")) }
+            for k in 0..p.footer.len() {
+                if p.footer[k].object(line, line, line.len()) is .Some(o) { r.set(o.keys[0], o.vals[0].clone()) }
+            }
+            if p.times.groups(line) is .Some(g) {
+                r.set("round_trip_ms_min", text_or_null(group(line, g, 1)))
+                r.set("round_trip_ms_avg", text_or_null(group(line, g, 2)))
+                r.set("round_trip_ms_max", text_or_null(group(line, g, 3)))
+                r.set("round_trip_ms_stddev", text_or_null(group(line, g, 4)))
+            }
+            continue
+        }
+        if has(line, "no answer yet for icmp_seq=") {
+            let stamped = line[0] == '['
+            let o = Record {}
+            o.add("type", .Str("timeout"))
+            o.add("timestamp", if stamped { text(rstrip_byte(lstrip_byte(word_of(line, 0)?, '['), ']')) } else { .Null })
+            o.add("icmp_seq", text(word_of(with_byte(line, '=', ' '), if stamped { 6 } else { 5 })?))
+            replies.add(move o)
+            continue
+        }
+        let t = trim(line)
+        let reply = has(line, " bytes from ")
+        if reply {
+            if p.reply.groups(t) is .Some(g) {
+                let o = Record {}
+                o.add("type", .Str("reply"))
+                o.add("timestamp", text_or_null(group(t, g, 1)))
+                o.add("bytes", text_or_null(group(t, g, 2)))
+                o.add("response_ip", either(t, g, 3, 4))
+                o.add("icmp_seq", text_or_null(group(t, g, 5)))
+                o.add("ttl", text_or_null(group(t, g, 6)))
+                o.add("time_ms", text_or_null(group(t, g, 7)))
+                o.add("duplicate", .Bool((group(t, g, 8) ?? "").contains("DUP!")))
+                replies.add(move o)
+                continue
+            }
+        }
+        if p.problem.groups(t) is .Some(g) {
+            let message = group(t, g, 5) ?? ""
+            let kind = if ipv4 { error_type(message) } else { error_type_v6(message) }
+            if kind.is_some() {
+                let o = Record {}
+                o.add("type", text_or_null(kind))
+                o.add("response_ip", either(t, g, 2, 3))
+                o.add("icmp_seq", text_or_null(group(t, g, 4)))
+                o.add("timestamp", text_or_null(group(t, g, 1)))
+                replies.add(move o)
+                continue
+            }
+        } else if (if ipv4 { error_type(line) } else { error_type_v6(line) }).is_some() {
+            replies.add(unreadable(line))
+            continue
+        }
+        if reply { replies.add(unreadable(line)) }
+    }
+    r
+}
+
+priv fn unreadable(line: [u8]) -> Record {
+    let o = Record {}
+    o.add("type", .Str("unparsable_line"))
+    o.add("unparsed_line", text(line))
+    o
+}
+
+/// Whether one of the words is an IPv6 address.
+priv fn has_ipv6(line: [u8]) -> bool {
+    if !has(line, ":") { return false }
+    let d: Vec<u8> = Vec.with_capacity(line.len())
+    for c in line { d.push(if c == '(' || c == ')' || c == ',' || c == '%' { ' ' } else { c }) }
+    for w in split(d) {
+        let s = d.view_of()[w.a..w.b]
+        let colons: u64 = 0
+        for c in s { if c == ':' { colons += 1 } }
+        if colons < 2 { continue }
+        if (try std.sys.Ipv6Addr.parse_bytes(s)).is_ok() { return true }
+    }
+    false
+}
+
+/// An error in an answer: its type, and the size and the sender if the line has them.
+priv fn bsd_error(kind: str, line: [u8]) -> Record {
+    let o = Record {}
+    o.add("type", .Str(kind.clone()))
+    let w = split(line)
+    if w.len() == 0 { return o }
+    o.add("bytes", text(line[w[0].a..w[0].b]))
+    if w.len() < 4 { return o }
+    let sender = line[w[3].a..w[3].b]
+    if w.len() > 4 && line[w[4].a] == '(' {
+        sender = strip_byte(strip_byte(strip_byte(line[w[4].a..w[4].b], ':'), '('), ')')
+    } else if ends(sender, ":") { sender = sender[..sender.len() - 1] }
+    o.add("response_ip", text(sender))
+    o
+}
+
+/// `SIZE bytes from ADDRESS icmp_seq N ttl N time N ms`, once the marks are spaces.
+priv fn bsd_reply(line: [u8], mark: u8) -> Record {
+    let d = with_byte(with_byte(line, mark, ' '), '=', ' ')
+    let w = split(d)
+    if w.len() < 10 { return unreadable(line) }
+    let f: Vec<str> = []
+    for i in 0..10 { f.push(owned(d.view_of()[w[i].a..w[i].b])) }
+    if !(f[4] == "icmp_seq" || f[4] == "seq") || !(f[6] == "ttl" || f[6] == "hlim") || f[8] != "time" { return unreadable(line) }
+    let o = Record {}
+    o.add("type", .Str("reply"))
+    o.add("bytes", .Str(f[0].clone()))
+    o.add("response_ip", .Str(f[3].clone()))
+    o.add("icmp_seq", .Str(f[5].clone()))
+    o.add("ttl", .Str(f[7].clone()))
+    o.add("time_ms", .Str(f[9].clone()))
+    o
+}
+
+/// The header of the packet that caused an error.
+priv fn returned_header(mut o: Record, line: [u8]) {
+    let w = split(line)
+    if w.len() < 12 { return }
+    let values: Vec<Value> = []
+    for i in 0..10 {
+        let s = line[w[i].a..w[i].b]
+        let n: u64 = 0
+        for c in s {
+            if !is_hex(c) || n >> 60 > 0 { return }
+            n = n * 16 + hex_digit(c)
+        }
+        values.push(.Num("$n"))
+    }
+    let names: Vec<str> = ["vr", "hl", "tos", "len", "id", "flg", "off", "ttl", "pro", "cks"]
+    for i in 0..10 { o.set(names[i], values[i].clone()) }
+    o.set("src", text(line[w[10].a..w[10].b]))
+    o.set("dst", text(line[w[11].a..w[11].b]))
+}
+
+/// Adds a reply, marked as a duplicate when its number was seen before.
+priv fn add_bsd(mut replies: Replies, mut seen: Set<str>, move o: Record) {
+    if o.text_of("icmp_seq") is .Some(n) { o.set("duplicate", .Bool(!seen.insert(n.clone()))) }
+    replies.add(move o)
+}
+
+priv fn bsd_ping(d: [u8], ls: Vec<Line>, mut replies: Replies) -> Record fails { Bad } {
+    let header = pattern(r"^PING [^ ]+ \(([^ ()]+)\)(?: from [^ ]+)?: (\d+) data bytes$")?
+    let r = Record {}
+    let fill = fill_pattern(line_text(d, ls[0]))
+    let start: u64 = if fill is .Null { 0 } else { 1 }
+    let seen: Set<str> = Set.new()
+    let footer = false
+    let ipv6 = false
+    // An error whose packet header may follow.
+    let waiting: Option<Record> = .None
+    for i in start..ls.len() {
+        let line = line_text(d, ls[i])
+        if line.len() == 0 { continue }
+        if starts(line, "PING ") {
+            let t = trim(line)
+            if header.groups(t) is .Some(g) {
+                r.set("destination_ip", text_or_null(group(t, g, 1)))
+                r.set("data_bytes", text_or_null(group(t, g, 2)))
+            } else {
+                r.set("destination_ip", text(rstrip_byte(rstrip_byte(lstrip_byte(word_of(line, 2)?, '('), ':'), ')')))
+                r.set("data_bytes", text(word_of(line, 3)?))
+            }
+            r.set("pattern", fill.clone())
+            continue
+        }
+        if starts(line, "PING6(") || starts(line, "PING(") {
+            ipv6 = true
+            let w = with_byte(plain_parens(line), '=', ' ')
+            r.set("source_ip", text(word_of(w, 4)?))
+            r.set("destination_ip", text(word_of(w, 6)?))
+            r.set("data_bytes", text(word_of(w, 1)?))
+            r.set("pattern", fill.clone())
+            continue
+        }
+        if starts(line, "---") {
+            footer = true
+            r.set("destination", text(word_of(line, 1)?))
+            continue
+        }
+        if footer {
+            if has(line, "packets transmitted") {
+                let double = has(line, " duplicates,")
+                r.set("packets_transmitted", text(word_of(line, 0)?))
+                r.set("packets_received", text(word_of(line, 3)?))
+                r.set("packet_loss_percent", text(rstrip_byte(word_of(line, if double { 8 } else { 6 })?, '%')))
+                r.set("duplicates", if double { text(lstrip_byte(word_of(line, 6)?, '+')) } else { .Str("0") })
+                continue
+            }
+            let parts = split_on(line, " = ")
+            if parts.len() < 2 { fail Bad {} }
+            let times = line[parts[1].a..parts[1].b]
+            let t = split_on(times, "/")
+            if t.len() < 3 { fail Bad {} }
+            r.set("round_trip_ms_min", text(times[t[0].a..t[0].b]))
+            r.set("round_trip_ms_avg", text(times[t[1].a..t[1].b]))
+            r.set("round_trip_ms_max", text(times[t[2].a..t[2].b]))
+            r.set("round_trip_ms_stddev", if t.len() == 4 { text(replaced(times[t[3].a..t[3].b], " ms", "")) } else { .Null })
+            continue
+        }
+        if ipv6 {
+            if error_type(line) is .Some(kind) { add_bsd(mut replies, mut seen, bsd_error(kind, line)); continue }
+        }
+        if has_ipv6(line) {
+            if has(line, " bytes from ") { add_bsd(mut replies, mut seen, bsd_reply(line, ',')) }
+            continue
+        }
+        if starts(line, "Request timeout for ") {
+            let o = Record {}
+            o.add("type", .Str("timeout"))
+            o.add("icmp_seq", text(word_of(line, 4)?))
+            add_bsd(mut replies, mut seen, move o)
+            continue
+        }
+        if error_type(line) is .Some(kind) { waiting = .Some(bsd_error(kind, line)); continue }
+        if waiting is .Some(w) {
+            if starts(line, "Vr") { continue }
+            let o = w.clone()
+            returned_header(mut o, line)
+            add_bsd(mut replies, mut seen, move o)
+            waiting = .None
+            continue
+        }
+        if has(line, " bytes from ") { add_bsd(mut replies, mut seen, bsd_reply(line, ':')) }
+    }
+    r
+}

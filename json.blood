@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT
+/// JSON values, and the writer that prints them one record at a time.
+namespace jc
+
+pub enum Value {
+    Null
+    Bool(bool)
+    /// A number, already written as JSON.
+    Num(str)
+    Str(str)
+    List(Vec<Value>)
+    Obj(Record)
+}
+
+/// An object that keeps the order in which its keys were first set, like a Python dictionary.
+pub struct Record {
+    pub keys: Vec<str> = []
+    pub vals: Vec<Value> = []
+}
+
+fn text(d: [u8]) -> Value { .Str(owned(d)) }
+
+fn opt_text(d: [u8], s: Option<regex.Span>) -> Value {
+    if s is .Some(v) { text(d[v.lo..v.hi]) } else { .Null }
+}
+
+fn Record.find(r: Record, key: str) -> Option<u64> {
+    for i in 0..r.keys.len() { if r.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+fn Record.set(mut r: Record, key: str, move v: Value) {
+    if r.find(key) is .Some(i) {
+        r.vals[i] = v
+        return
+    }
+    r.keys.push(key.clone())
+    r.vals.push(v)
+}
+
+/// Adds a key that is known to be new.
+fn Record.add(mut r: Record, key: str, move v: Value) {
+    r.keys.push(key.clone())
+    r.vals.push(v)
+}
+
+/// Moves the value of `old` to the end under the name `new`.
+fn Record.rename(mut r: Record, old: str, new: str) {
+    let .Some(i) = r.find(old) else { return }
+    let v = std.mem.replace(mut r.vals[i], .Null)
+    let _ = try r.keys.remove(i)
+    let _ = try r.vals.remove(i)
+    r.set(new, move v)
+}
+
+/// The text of `key`, if it is there and is text.
+fn Record.text_of(r: Record, key: str) -> Option<str> {
+    let .Some(i) = r.find(key) else { return .None }
+    match r.vals[i] {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Changes the text of `key` to a whole number, or to null when it isn't one.
+fn Record.make_int(mut r: Record, key: str) {
+    let .Some(i) = r.find(key) else { return }
+    let v: Value = match r.vals[i] {
+        .Str(s) => to_int(s)
+        _ => return
+    }
+    r.vals[i] = v
+}
+
+fn Record.make_float(mut r: Record, key: str) {
+    let .Some(i) = r.find(key) else { return }
+    let v: Value = match r.vals[i] {
+        .Str(s) => to_float(s)
+        _ => return
+    }
+    r.vals[i] = v
+}
+
+/// How much output gathers before it is written.
+const CHUNK: u64 = 65536
+/// Output is held back up to this size, so that a late error prints nothing but the error.
+const HOLD: u64 = 1 << 20
+
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Keep the output until the input is known to be good.
+    Hold
+    /// Too much to keep: only find out whether the input is good.
+    Check
+    /// Write as it comes.
+    Stream
+}
+
+/// Receives the records of a parser and writes them as one JSON document.
+pub struct Sink {
+    pub mode: Mode
+    pretty: bool
+    buf: std.bytes.Bytes
+    count: u64 = 0
+    /// Set once the warning has been printed, or to keep it from being printed.
+    warned: bool
+}
+
+fn Sink.new(mode: Mode, pretty: bool, warned: bool) -> Sink {
+    Sink { mode, pretty, warned, buf: std.bytes.Bytes.new() }
+}
+
+fn Sink.warn(mut s: Sink, message: str) needs { std.sys.Stdio } {
+    if s.warned { return }
+    s.warned = true
+    std.sys.Stdio.eprintln("jc-blood:  Warning - $message")
+}
+
+/// Adds one item of the top-level list.
+fn Sink.item(mut s: Sink, v: Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.mode is .Check { return }
+    s.buf.push_byte(if s.count == 0 { '[' } else { ',' })
+    s.count += 1
+    if s.pretty { newline(mut s.buf, 1) }
+    write_value(mut s.buf, v, s.pretty, 1)
+    s.spill()?
+}
+
+fn Sink.record(mut s: Sink, move r: Record) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    s.item(.Obj(move r))?
+}
+
+fn Sink.end_list(mut s: Sink) {
+    if s.mode is .Check { return }
+    if s.count == 0 { s.buf.push_str("[]\n"); return }
+    if s.pretty { newline(mut s.buf, 0) }
+    s.buf.push_str("]\n")
+}
+
+/// Writes a document that is a single value.
+fn Sink.whole(mut s: Sink, v: Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.mode is .Check { return }
+    write_value(mut s.buf, v, s.pretty, 0)
+    s.buf.push_byte('\n')
+    s.spill()?
+}
+
+priv fn Sink.spill(mut s: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.mode is .Hold && s.buf.len() > HOLD {
+        s.mode = .Check
+        s.buf = std.bytes.Bytes.new()
+    }
+    if s.mode is .Stream && s.buf.len() >= CHUNK { s.flush()? }
+}
+
+fn Sink.flush(mut s: Sink) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.buf.len() > 0 { std.sys.Stdio.write_out(s.buf.view_of())? }
+    s.buf.clear()
+}
+
+priv fn newline(mut b: std.bytes.Bytes, depth: u64) {
+    b.push_byte('\n')
+    for _i in 0..depth { b.push_str("  ") }
+}
+
+fn write_value(mut b: std.bytes.Bytes, v: Value, pretty: bool, depth: u64) {
+    match v {
+        .Null => b.push_str("null")
+        .Bool(x) => b.push_str(if x { "true" } else { "false" })
+        .Num(n) => b.push_str(n)
+        .Str(s) => write_text(mut b, s)
+        .List(items) => {
+            if items.len() == 0 { b.push_str("[]"); return }
+            b.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { b.push_byte(',') }
+                if pretty { newline(mut b, depth + 1) }
+                write_value(mut b, items[i], pretty, depth + 1)
+            }
+            if pretty { newline(mut b, depth) }
+            b.push_byte(']')
+        }
+        .Obj(r) => {
+            if r.keys.len() == 0 { b.push_str("{}"); return }
+            b.push_byte('{')
+            for i in 0..r.keys.len() {
+                if i > 0 { b.push_byte(',') }
+                if pretty { newline(mut b, depth + 1) }
+                write_text(mut b, r.keys[i])
+                b.push_byte(':')
+                if pretty { b.push_byte(' ') }
+                write_value(mut b, r.vals[i], pretty, depth + 1)
+            }
+            if pretty { newline(mut b, depth) }
+            b.push_byte('}')
+        }
+    }
+}
+
+/// Control characters, DEL and U+0080 to U+009F are escaped. Everything else stays as it is.
+priv fn write_text(mut b: std.bytes.Bytes, d: [u8]) {
+    let hex = b"0123456789abcdef"
+    b.push_byte('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let wide = c == 0xc2 && d[i + 1] < 0xa0
+        if c >= 32 && c != '"' && c != '\\' && c != 127 && !wide { i += 1; continue }
+        if i > from { b.push_bytes(d[from..i]) }
+        let code = if wide { i += 1; d[i] } else { c }
+        i += 1
+        from = i
+        match code {
+            '"' => b.push_str("\\\"")
+            '\\' => b.push_str("\\\\")
+            '\n' => b.push_str("\\n")
+            '\r' => b.push_str("\\r")
+            '\t' => b.push_str("\\t")
+            8 => b.push_str("\\b")
+            12 => b.push_str("\\f")
+            _ => {
+                b.push_str("\\u00")
+                b.push_byte(hex[(code >> 4).to_u64()])
+                b.push_byte(hex[(code & 15).to_u64()])
+            }
+        }
+    }
+    if from < d.len() { b.push_bytes(d[from..]) }
+    b.push_byte('"')
+}
+
+fn to_json(v: Value, pretty: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    write_value(mut b, v, pretty, 0)
+    owned(b)
+}
+
+test "writes JSON like Python" {
+    let r = Record {}
+    r.set("a", .Num("1"))
+    r.set("b", .List([.Null, .Bool(true), .Str("x\"\\\n\x01\u{85}\u{e9}\x7f")]))
+    r.set("c", .Obj(Record {}))
+    r.set("a", .Num("2"))
+    r.rename("b", "d")
+    let v: Value = .Obj(move r)
+    assert to_json(v, false) == "{\"a\":2,\"c\":{},\"d\":[null,true,\"x\\\"\\\\\\n\\u0001\\u0085\u{e9}\\u007f\"]}"
+    assert to_json(v, true) == "{\n  \"a\": 2,\n  \"c\": {},\n  \"d\": [\n    null,\n    true,\n    \"x\\\"\\\\\\n\\u0001\\u0085\u{e9}\\u007f\"\n  ]\n}"
+}

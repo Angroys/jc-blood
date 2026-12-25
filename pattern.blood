@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+/// Regular expressions whose groups fill the keys of an object.
+namespace jc
+
+pub struct Pattern {
+    m: regex.PcreMatcher
+    sc: regex.PcreScratch
+    pub keys: Vec<str>
+    /// Lower-case text that every match contains, to skip most lines cheaply.
+    need: str
+}
+
+/// `source` is one of ours, so a refusal is a mistake in this program.
+fn Pattern.new(source: str, keys: Vec<str>, need: str) -> Pattern fails { Bad } {
+    let m = try { regex.compile_pcre(source)? } catch { regex.Refused { why, .. } => fail Bad { why: "pattern $source: $why" } }
+    let sc = m.scratch()
+    Pattern { m, sc, keys: keys.clone(), need: need.clone() }
+}
+
+/// The groups of the first match. Group 0 is the whole match.
+fn Pattern.groups(mut p: Pattern, d: [u8]) -> Option<Vec<Option<regex.Span>>> {
+    p.m.captures_at_scratch(d, 0, mut p.sc)
+}
+
+/// The match as an object, if it starts at or before `limit`. `low` is `d` in lower case.
+fn Pattern.object(mut p: Pattern, d: [u8], low: [u8], limit: u64) -> Option<Record> {
+    if p.need.len() > 0 && !has(low, p.need) { return .None }
+    let g = p.groups(d)?
+    let all = g[0]?
+    if all.lo > limit { return .None }
+    let r = Record {}
+    for i in 0..p.keys.len() { r.add(p.keys[i], opt_text(d, g[i + 1])) }
+    .Some(r)
+}
+
+/// Text of group `i`, if it took part in the match.
+fn group(d: [u8], g: Vec<Option<regex.Span>>, i: u64) -> Option<str> {
+    if g[i] is .Some(s) { .Some(owned(d[s.lo..s.hi])) } else { .None }
+}
+
+fn text_or_null(s: Option<str>) -> Value { if s is .Some(v) { .Str(v.clone()) } else { .Null } }
+
+/// Text of group `i`, or of group `j` when `i` took no part in the match.
+fn either(d: [u8], g: Vec<Option<regex.Span>>, i: u64, j: u64) -> Value { opt_text(d, if g[i].is_some() { g[i] } else { g[j] }) }
