@@ -1,8 +1,6 @@
-# jc-blood
+# jc-blood: a jc alternative in Blood for converting command output to JSON
 
-Turns the output of common commands into JSON, with the same keys and values as
-[jc](https://github.com/kellyjonbrazil/jc) 1.27.0. It is written in Blood 0.0.23, which is
-pre-alpha: expect breaking changes, and do not rely on this tool for anything critical yet.
+jc-blood is an independent partial port of [jc](https://github.com/kellyjonbrazil/jc) 1.27.0 written in [Blood](https://github.com/anomalyco/blood) that turns the output of common commands into JSON with the same keys and values. It is for shell users and scripts that want to parse output from 11 commands such as `df`, `ls`, `ps`, and `git log` into JSON without running Python. This first version is not a full copy of jc yet, and it is written in Blood 0.0.23, which is pre-alpha: expect breaking changes, and do not rely on this tool for anything critical yet.
 
 ```sh
 $ jc-blood -p df -h /
@@ -15,6 +13,8 @@ $ jc-blood -p df -h /
 
 > **Not a full copy yet.** This first version does part of what jc does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -92,3 +92,17 @@ the same length, the same way in output and JSON.
 MIT, see [LICENSE](LICENSE). This is a translation of parts of jc by Kelly Brazil and contributors,
 and the fixtures are theirs. The `ifconfig` expressions come from ifconfig-parser and the size
 conversion from humanfriendly. This project is not affiliated with jc.
+
+## Questions
+
+### Can jc-blood replace jc?
+
+No, jc-blood is a partial first version written in pre-alpha Blood 0.0.23 and is not affiliated with jc. It supports 11 parsers (df, dig, du, env, git-log, ifconfig, ls, lsof, mount, ping, and ps) and is missing every other jc parser including netstat and file-format parsers, plus streaming parsers, YAML output, colors, slices, --slurp, --meta-out, plugins, reading /proc files, shell completions, AIX mount, non-English month names, and full TZ rules. Expect breaking changes and do not rely on it for critical work.
+
+### How fast is jc-blood compared to jc?
+
+In measurements by this project on Apple silicon macOS against jc 1.27.0 on Python 3.15.2 with byte-for-byte identical output, parsing a 1.5 KB df output took 3 ms and 2.6 MB versus 52 ms and 29 MB for jc. On larger inputs, ls -l with 280,000 files (18 MB) took 0.21 s and 51 MB versus 1.8 s and 268-310 MB, and ps aux with 200,000 rows (23 MB) took 0.21 s and 56 MB versus 1.5 s and 374-388 MB.
+
+### Which jc parsers and options work in jc-blood?
+
+It implements 11 command parsers (--df, --dig, --du, --env, --git-log, --ifconfig, --ls, --lsof, --mount, --ping, and --ps), either reading from a pipe or running the command directly. It supports -p/--pretty, -r/--raw, -q/--quiet, -h/--help, and -v/--version, accepts -m and -u as no-ops, and limits input to 4 GB.
